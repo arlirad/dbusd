@@ -18,6 +18,17 @@
 #include <time.h>
 #include <unistd.h>
 
+// Older libc headers predate the kernel's SO_PEERCRED support; the option and
+// the structure are the Linux ones either way.
+#ifndef SO_PEERCRED
+#define SO_PEERCRED 17
+struct ucred {
+    pid_t pid;
+    uid_t uid;
+    gid_t gid;
+};
+#endif
+
 #define DBUSD_BUS_NAME "org.freedesktop.DBus"
 #define DBUSD_BUS_PATH "/org/freedesktop/DBus"
 
