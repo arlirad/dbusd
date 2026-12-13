@@ -1,0 +1,1032 @@
+#define _GNU_SOURCE 1
+
+#include "broker.h"
+
+#include "message.h"
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+
+#include <errno.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DBUSD_BUS_NAME "org.freedesktop.DBus"
+#define DBUSD_BUS_PATH "/org/freedesktop/DBus"
+
+static uint32_t load_u32(const uint8_t* data, int big_endian) {
+    if (big_endian)
+        return (uint32_t) data[0] << 24 | (uint32_t) data[1] << 16 |
+               (uint32_t) data[2] << 8 | data[3];
+
+    return (uint32_t) data[3] << 24 | (uint32_t) data[2] << 16 | (uint32_t) data[1] << 8 |
+           data[0];
+}
+
+static void store_u32(uint8_t* data, uint32_t value) {
+    data[0] = (uint8_t) value;
+    data[1] = (uint8_t) (value >> 8);
+    data[2] = (uint8_t) (value >> 16);
+    data[3] = (uint8_t) (value >> 24);
+}
+
+/* Total size the fixed header declares, even before the body arrived. */
+static size_t declared_size(const uint8_t* data, size_t size) {
+    if (size < DBUS_HEADER_SIZE || (data[0] != 'l' && data[0] != 'B'))
+        return 0;
+
+    const int big_endian = data[0] == 'B';
+
+    const uint32_t body_length   = load_u32(data + 4, big_endian);
+    const uint32_t fields_length = load_u32(data + 12, big_endian);
+
+    const size_t fields_end = (size_t) DBUS_HEADER_SIZE + fields_length;
+
+    if (fields_end < DBUS_HEADER_SIZE)
+        return 0;
+
+    const size_t body_offset = (fields_end + 7u) & ~(size_t) 7u;
+
+    if (body_offset > DBUS_MAX_MESSAGE || body_length > DBUS_MAX_MESSAGE - body_offset)
+        return 0;
+
+    return body_offset + body_length;
+}
+
+static struct dbusd_connection* connection_by_id(struct dbusd_broker* broker, int id) {
+    if (id == 0)
+        return NULL;
+
+    for (int index = 0; index < DBUSD_BROKER_CONNECTIONS; ++index) {
+        if (broker->connections[index].used && broker->connections[index].id == id)
+            return &broker->connections[index];
+    }
+
+    return NULL;
+}
+
+static void append_raw(struct dbusd_connection* connection, const uint8_t* data,
+                       size_t size) {
+    if (size > sizeof connection->output - connection->output_used) {
+        fprintf(stderr, "dbusd: output buffer full, dropping %zu bytes\n", size);
+
+        return;
+    }
+
+    memcpy(connection->output + connection->output_used, data, size);
+
+    connection->output_used += size;
+}
+
+static int append_message(struct dbusd_connection* connection, uint8_t type,
+                          uint8_t flags, uint32_t serial,
+                          const struct dbus_fields* fields, const void* body,
+                          uint32_t body_length) {
+    size_t written = 0;
+
+    if (dbus_message_build(connection->output + connection->output_used,
+                           sizeof connection->output - connection->output_used, &written,
+                           type, flags, serial, fields, body, body_length) != 0) {
+        fprintf(stderr, "dbusd: message does not fit the output buffer\n");
+
+        return -1;
+    }
+
+    connection->output_used += written;
+
+    return 0;
+}
+
+static void emit_name_owner_changed(struct dbusd_broker* broker, const char* name,
+                                    const char* old_owner, const char* new_owner);
+
+static void close_connection(struct dbusd_broker*     broker,
+                             struct dbusd_connection* connection) {
+    if (!connection->used)
+        return;
+
+    char unique[DBUSD_UNIQUE_MAX] = {0};
+
+    const char* name = dbusd_names_unique(&broker->names, connection->id);
+
+    if (name != NULL)
+        snprintf(unique, sizeof unique, "%s", name);
+
+    const int helloed = connection->helloed;
+
+    connection->used = 0;
+
+    dbusd_names_remove(&broker->names, connection->id);
+    dbusd_matches_clear(&connection->matches);
+
+    if (connection->fd >= 0)
+        close(connection->fd);
+
+    connection->fd = -1;
+
+    if (helloed)
+        emit_name_owner_changed(broker, unique, unique, "");
+}
+
+void dbusd_broker_init(struct dbusd_broker* broker, const struct dbusd_config* config) {
+    memset(broker, 0, sizeof *broker);
+
+    broker->listen_fd = -1;
+    broker->config    = config;
+    broker->running   = 1;
+
+    dbusd_names_init(&broker->names);
+
+    struct timespec now = {0, 0};
+
+    clock_gettime(CLOCK_REALTIME, &now);
+
+    const uint64_t seed = (uint64_t) now.tv_sec * 1000000007u ^
+                          (uint64_t) now.tv_nsec * 2654435761u ^
+                          ((uint64_t) getpid() << 32);
+
+    uint64_t state = seed;
+
+    for (int index = 0; index < 32; index += 2) {
+        // splitmix64: one step per byte pair.
+        state += 0x9e3779b97f4a7c15u;
+
+        uint64_t value = state;
+
+        value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9u;
+        value = (value ^ (value >> 27)) * 0x94d049bb133111ebu;
+        value ^= value >> 31;
+
+        static const char hex[] = "0123456789abcdef";
+
+        broker->guid[index]     = hex[(value >> 4) & 0xf];
+        broker->guid[index + 1] = hex[value & 0xf];
+    }
+}
+
+static int make_parents(const char* path) {
+    char buffer[DBUSD_PATH_MAX];
+
+    if (strlen(path) + 1 > sizeof buffer)
+        return -1;
+
+    strcpy(buffer, path);
+
+    char* slash = strrchr(buffer, '/');
+
+    if (slash == NULL || slash == buffer)
+        return 0;
+
+    *slash = '\0';
+
+    for (char* cursor = buffer + 1; *cursor != '\0'; ++cursor) {
+        if (*cursor != '/')
+            continue;
+
+        *cursor = '\0';
+
+        (void) mkdir(buffer, 0755);
+
+        *cursor = '/';
+    }
+
+    (void) mkdir(buffer, 0755);
+
+    return 0;
+}
+
+int dbusd_broker_listen(struct dbusd_broker* broker, const char* path) {
+    if (broker == NULL || path == NULL || path[0] == '\0')
+        return -1;
+
+    (void) make_parents(path);
+
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        fprintf(stderr, "dbusd: socket: %s\n", strerror(errno));
+
+        return -1;
+    }
+
+    struct sockaddr_un address;
+
+    memset(&address, 0, sizeof address);
+
+    address.sun_family = AF_UNIX;
+
+    if (strlen(path) + 1 > sizeof address.sun_path) {
+        close(fd);
+
+        return -1;
+    }
+
+    strcpy(address.sun_path, path);
+    (void) unlink(path);
+
+    if (bind(fd, (struct sockaddr*) &address, sizeof address) < 0 || listen(fd, 16) < 0) {
+        fprintf(stderr, "dbusd: cannot listen on %s: %s\n", path, strerror(errno));
+        close(fd);
+
+        return -1;
+    }
+
+    broker->listen_fd = fd;
+
+    return 0;
+}
+
+void dbusd_broker_stop(struct dbusd_broker* broker) {
+    if (broker != NULL)
+        broker->running = 0;
+}
+
+/* ---- dispatching ----------------------------------------------------- */
+
+static void reply_error(struct dbusd_broker* broker, struct dbusd_connection* connection,
+                        const struct dbus_header* call, const char* name,
+                        const char* text) {
+    struct dbus_writer writer;
+
+    dbus_writer_init(&writer, broker->scratch, sizeof broker->scratch, 0, 0);
+
+    if (text != NULL && dbus_writer_string(&writer, text) != 0)
+        return;
+
+    const struct dbus_fields fields = {
+        .error_name   = name,
+        .destination  = dbusd_names_unique(&broker->names, connection->id),
+        .sender       = DBUSD_BUS_NAME,
+        .signature    = text != NULL ? "s" : NULL,
+        .reply_serial = call->serial,
+    };
+
+    (void) append_message(connection, DBUS_ERROR, 0, ++broker->next_serial, &fields,
+                          broker->scratch, (uint32_t) writer.offset);
+}
+
+static void reply_empty(struct dbusd_broker* broker, struct dbusd_connection* connection,
+                        const struct dbus_header* call) {
+    const struct dbus_fields fields = {
+        .destination  = dbusd_names_unique(&broker->names, connection->id),
+        .sender       = DBUSD_BUS_NAME,
+        .reply_serial = call->serial,
+    };
+
+    (void) append_message(connection, DBUS_METHOD_RETURN, 0, ++broker->next_serial,
+                          &fields, NULL, 0);
+}
+
+static void reply_u32(struct dbusd_broker* broker, struct dbusd_connection* connection,
+                      const struct dbus_header* call, uint32_t value) {
+    struct dbus_writer writer;
+
+    dbus_writer_init(&writer, broker->scratch, sizeof broker->scratch, 0, 0);
+
+    if (dbus_writer_u32(&writer, value) != 0)
+        return;
+
+    const struct dbus_fields fields = {
+        .destination  = dbusd_names_unique(&broker->names, connection->id),
+        .sender       = DBUSD_BUS_NAME,
+        .signature    = "u",
+        .reply_serial = call->serial,
+    };
+
+    (void) append_message(connection, DBUS_METHOD_RETURN, 0, ++broker->next_serial,
+                          &fields, broker->scratch, (uint32_t) writer.offset);
+}
+
+static void reply_string(struct dbusd_broker* broker, struct dbusd_connection* connection,
+                         const struct dbus_header* call, const char* signature,
+                         const char* value) {
+    struct dbus_writer writer;
+
+    dbus_writer_init(&writer, broker->scratch, sizeof broker->scratch, 0, 0);
+
+    if (dbus_writer_string(&writer, value) != 0)
+        return;
+
+    const struct dbus_fields fields = {
+        .destination  = dbusd_names_unique(&broker->names, connection->id),
+        .sender       = DBUSD_BUS_NAME,
+        .signature    = signature,
+        .reply_serial = call->serial,
+    };
+
+    (void) append_message(connection, DBUS_METHOD_RETURN, 0, ++broker->next_serial,
+                          &fields, broker->scratch, (uint32_t) writer.offset);
+}
+
+static void reply_boolean(struct dbusd_broker*      broker,
+                          struct dbusd_connection*  connection,
+                          const struct dbus_header* call, int value) {
+    struct dbus_writer writer;
+
+    dbus_writer_init(&writer, broker->scratch, sizeof broker->scratch, 0, 0);
+
+    if (dbus_writer_u32(&writer, value != 0 ? 1u : 0u) != 0)
+        return;
+
+    const struct dbus_fields fields = {
+        .destination  = dbusd_names_unique(&broker->names, connection->id),
+        .sender       = DBUSD_BUS_NAME,
+        .signature    = "b",
+        .reply_serial = call->serial,
+    };
+
+    (void) append_message(connection, DBUS_METHOD_RETURN, 0, ++broker->next_serial,
+                          &fields, broker->scratch, (uint32_t) writer.offset);
+}
+
+static void send_name_signal(struct dbusd_broker*     broker,
+                             struct dbusd_connection* connection, const char* member,
+                             const char* name) {
+    struct dbus_writer writer;
+
+    dbus_writer_init(&writer, broker->scratch, sizeof broker->scratch, 0, 0);
+
+    if (dbus_writer_string(&writer, name) != 0)
+        return;
+
+    const struct dbus_fields fields = {
+        .path        = DBUSD_BUS_PATH,
+        .interface   = DBUSD_BUS_NAME,
+        .member      = member,
+        .destination = dbusd_names_unique(&broker->names, connection->id),
+        .sender      = DBUSD_BUS_NAME,
+        .signature   = "s",
+    };
+
+    (void) append_message(connection, DBUS_SIGNAL, 0, ++broker->next_serial, &fields,
+                          broker->scratch, (uint32_t) writer.offset);
+}
+
+static void broadcast_signal(struct dbusd_broker*      broker,
+                             const struct dbus_fields* fields, const void* body,
+                             uint32_t body_length) {
+    const struct dbusd_signal signal = {
+        .sender    = fields->sender,
+        .path      = fields->path,
+        .interface = fields->interface,
+        .member    = fields->member,
+    };
+
+    for (int index = 0; index < DBUSD_BROKER_CONNECTIONS; ++index) {
+        struct dbusd_connection* connection = &broker->connections[index];
+
+        if (!connection->used || !connection->helloed)
+            continue;
+
+        if (!dbusd_matches_signal(&connection->matches, &signal))
+            continue;
+
+        (void) append_message(connection, DBUS_SIGNAL, 0, ++broker->next_serial, fields,
+                              body, body_length);
+    }
+}
+
+static void emit_name_owner_changed(struct dbusd_broker* broker, const char* name,
+                                    const char* old_owner, const char* new_owner) {
+    struct dbus_writer writer;
+
+    dbus_writer_init(&writer, broker->scratch, sizeof broker->scratch, 0, 0);
+
+    if (dbus_writer_string(&writer, name) != 0 ||
+        dbus_writer_string(&writer, old_owner) != 0 ||
+        dbus_writer_string(&writer, new_owner) != 0)
+        return;
+
+    const struct dbus_fields fields = {
+        .path      = DBUSD_BUS_PATH,
+        .interface = DBUSD_BUS_NAME,
+        .member    = "NameOwnerChanged",
+        .sender    = DBUSD_BUS_NAME,
+        .signature = "sss",
+    };
+
+    broadcast_signal(broker, &fields, broker->scratch, (uint32_t) writer.offset);
+}
+
+static int body_reader(struct dbus_reader* reader, const struct dbus_header* header,
+                       const uint8_t* data) {
+    dbus_reader_init(reader, data, header->body_offset + header->body_length,
+                     header->body_offset, header->endianness == 'B');
+
+    return 0;
+}
+
+static void handle_request_name(struct dbusd_broker*      broker,
+                                struct dbusd_connection*  connection,
+                                const struct dbus_header* header, const uint8_t* data) {
+    struct dbus_reader reader;
+    const char*        name  = NULL;
+    uint32_t           flags = 0;
+
+    body_reader(&reader, header, data);
+
+    if (dbus_reader_string(&reader, &name) != 0 ||
+        dbus_reader_u32(&reader, &flags) != 0) {
+        reply_error(broker, connection, header, "org.freedesktop.DBus.Error.InvalidArgs",
+                    "expected a name and flags");
+
+        return;
+    }
+
+    if (!dbusd_name_valid(name)) {
+        reply_error(broker, connection, header, "org.freedesktop.DBus.Error.InvalidArgs",
+                    "invalid bus name");
+
+        return;
+    }
+
+    const int owner_before = dbusd_names_owner(&broker->names, name);
+
+    uint32_t result = 0;
+
+    if (dbusd_names_request(&broker->names, connection->id, name, flags, &result) != 0) {
+        reply_error(broker, connection, header, "org.freedesktop.DBus.Error.Failed",
+                    "cannot register the name");
+
+        return;
+    }
+
+    const int owner_after = dbusd_names_owner(&broker->names, name);
+
+    if (result == DBUSD_REQUEST_PRIMARY_OWNER) {
+        const char* old_unique = dbusd_names_unique(&broker->names, owner_before);
+        const char* new_unique = dbusd_names_unique(&broker->names, owner_after);
+
+        emit_name_owner_changed(broker, name, old_unique != NULL ? old_unique : "",
+                                new_unique != NULL ? new_unique : "");
+
+        send_name_signal(broker, connection, "NameAcquired", name);
+    }
+
+    reply_u32(broker, connection, header, result);
+}
+
+static void handle_release_name(struct dbusd_broker*      broker,
+                                struct dbusd_connection*  connection,
+                                const struct dbus_header* header, const uint8_t* data) {
+    struct dbus_reader reader;
+    const char*        name = NULL;
+
+    body_reader(&reader, header, data);
+
+    if (dbus_reader_string(&reader, &name) != 0) {
+        reply_error(broker, connection, header, "org.freedesktop.DBus.Error.InvalidArgs",
+                    "expected a name");
+
+        return;
+    }
+
+    uint32_t result = 0;
+
+    if (dbusd_names_release(&broker->names, connection->id, name, &result) != 0) {
+        reply_error(broker, connection, header, "org.freedesktop.DBus.Error.Failed",
+                    "cannot release the name");
+
+        return;
+    }
+
+    if (result == DBUSD_RELEASE_RELEASED) {
+        const char* unique = dbusd_names_unique(&broker->names, connection->id);
+
+        emit_name_owner_changed(broker, name, unique != NULL ? unique : "", "");
+        send_name_signal(broker, connection, "NameLost", name);
+    }
+
+    reply_u32(broker, connection, header, result);
+}
+
+static void handle_add_match(struct dbusd_broker*      broker,
+                             struct dbusd_connection*  connection,
+                             const struct dbus_header* header, const uint8_t* data,
+                             int adding) {
+    struct dbus_reader reader;
+    const char*        rule = NULL;
+
+    body_reader(&reader, header, data);
+
+    if (dbus_reader_string(&reader, &rule) != 0) {
+        reply_error(broker, connection, header, "org.freedesktop.DBus.Error.InvalidArgs",
+                    "expected a match rule");
+
+        return;
+    }
+
+    char error[128] = {0};
+
+    if (adding) {
+        if (dbusd_matches_add(&connection->matches, rule, error, sizeof error) != 0) {
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.MatchRuleInvalid", error);
+
+            return;
+        }
+    }
+    else if (dbusd_matches_remove(&connection->matches, rule) != 0) {
+        reply_error(broker, connection, header,
+                    "org.freedesktop.DBus.Error.MatchRuleNotFound",
+                    "the rule is not registered");
+
+        return;
+    }
+
+    reply_empty(broker, connection, header);
+}
+
+static void handle_list_names(struct dbusd_broker*      broker,
+                              struct dbusd_connection*  connection,
+                              const struct dbus_header* header) {
+    // The broker is single threaded, so the name table can live here instead
+    // of on the (small) kernel stack.
+    static char list[DBUSD_MAX_CONNECTIONS + DBUSD_MAX_WELL_KNOWN + 1][DBUSD_NAME_MAX];
+
+    size_t count = dbusd_names_list(&broker->names, list, sizeof list / sizeof list[0]);
+
+    snprintf(list[count], DBUSD_NAME_MAX, "%s", DBUSD_BUS_NAME);
+    ++count;
+
+    struct dbus_writer writer;
+
+    dbus_writer_init(&writer, broker->scratch, sizeof broker->scratch, 0, 0);
+
+    if (dbus_writer_u32(&writer, 0) != 0)
+        return;
+
+    const size_t start = writer.offset;
+
+    for (size_t index = 0; index < count; ++index) {
+        if (dbus_writer_string(&writer, list[index]) != 0)
+            return;
+    }
+
+    store_u32(broker->scratch, (uint32_t) (writer.offset - start));
+
+    const struct dbus_fields fields = {
+        .destination  = dbusd_names_unique(&broker->names, connection->id),
+        .sender       = DBUSD_BUS_NAME,
+        .signature    = "as",
+        .reply_serial = header->serial,
+    };
+
+    (void) append_message(connection, DBUS_METHOD_RETURN, 0, ++broker->next_serial,
+                          &fields, broker->scratch, (uint32_t) writer.offset);
+}
+
+static void handle_bus_call(struct dbusd_broker*      broker,
+                            struct dbusd_connection*  connection,
+                            const struct dbus_header* header, const uint8_t* data) {
+    const char* member    = header->member != NULL ? header->member : "";
+    const char* interface = header->interface != NULL ? header->interface : "";
+
+    if (strcmp(member, "Hello") == 0) {
+        if (connection->helloed) {
+            reply_error(broker, connection, header, "org.freedesktop.DBus.Error.Failed",
+                        "Hello was already handled");
+
+            return;
+        }
+
+        connection->helloed = 1;
+
+        const char* unique = dbusd_names_unique(&broker->names, connection->id);
+
+        reply_string(broker, connection, header, "s", unique != NULL ? unique : "");
+        send_name_signal(broker, connection, "NameAcquired",
+                         unique != NULL ? unique : "");
+        emit_name_owner_changed(broker, unique != NULL ? unique : "", "",
+                                unique != NULL ? unique : "");
+
+        return;
+    }
+
+    if (strcmp(interface, "org.freedesktop.DBus.Peer") == 0) {
+        if (strcmp(member, "Ping") == 0)
+            reply_empty(broker, connection, header);
+        else if (strcmp(member, "GetMachineId") == 0)
+            reply_string(broker, connection, header, "s", broker->guid);
+        else
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.UnknownMethod", "unknown method");
+
+        return;
+    }
+
+    if (!connection->helloed) {
+        reply_error(broker, connection, header, "org.freedesktop.DBus.Error.AccessDenied",
+                    "Hello must be the first message");
+
+        return;
+    }
+
+    if (strcmp(member, "RequestName") == 0) {
+        handle_request_name(broker, connection, header, data);
+    }
+    else if (strcmp(member, "ReleaseName") == 0) {
+        handle_release_name(broker, connection, header, data);
+    }
+    else if (strcmp(member, "AddMatch") == 0) {
+        handle_add_match(broker, connection, header, data, 1);
+    }
+    else if (strcmp(member, "RemoveMatch") == 0) {
+        handle_add_match(broker, connection, header, data, 0);
+    }
+    else if (strcmp(member, "GetNameOwner") == 0) {
+        struct dbus_reader reader;
+        const char*        name = NULL;
+
+        body_reader(&reader, header, data);
+
+        if (dbus_reader_string(&reader, &name) != 0) {
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.InvalidArgs", "expected a name");
+
+            return;
+        }
+
+        const char* unique =
+            dbusd_names_unique(&broker->names, dbusd_names_owner(&broker->names, name));
+        if (unique == NULL)
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.NameHasNoOwner",
+                        "the name has no owner");
+        else
+            reply_string(broker, connection, header, "s", unique);
+    }
+    else if (strcmp(member, "NameHasOwner") == 0) {
+        struct dbus_reader reader;
+        const char*        name = NULL;
+
+        body_reader(&reader, header, data);
+
+        if (dbus_reader_string(&reader, &name) != 0) {
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.InvalidArgs", "expected a name");
+
+            return;
+        }
+
+        reply_boolean(broker, connection, header,
+                      dbusd_names_owner(&broker->names, name) != 0);
+    }
+    else if (strcmp(member, "ListNames") == 0) {
+        handle_list_names(broker, connection, header);
+    }
+    else if (strcmp(member, "GetId") == 0) {
+        reply_string(broker, connection, header, "s", broker->guid);
+    }
+    else if (strcmp(member, "StartServiceByName") == 0) {
+        reply_error(broker, connection, header,
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    "activation is handled by daemond (not wired yet)");
+    }
+    else {
+        reply_error(broker, connection, header,
+                    "org.freedesktop.DBus.Error.UnknownMethod", "unknown method");
+    }
+}
+
+static void deliver(struct dbusd_broker* broker, struct dbusd_connection* target,
+                    struct dbusd_connection* source, const struct dbus_header* header,
+                    const uint8_t* data);
+
+static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* connection,
+                     const struct dbus_header* header, const uint8_t* data, size_t size) {
+    (void) size;
+
+    const char* destination = header->destination;
+
+    if (header->type == DBUS_METHOD_CALL) {
+        const int to_bus = destination != NULL
+                               ? strcmp(destination, DBUSD_BUS_NAME) == 0
+                               : header->interface != NULL &&
+                                     strcmp(header->interface, DBUSD_BUS_NAME) == 0;
+
+        if (to_bus || (destination == NULL && header->path != NULL &&
+                       strcmp(header->path, DBUSD_BUS_PATH) == 0)) {
+            handle_bus_call(broker, connection, header, data);
+
+            return;
+        }
+
+        const int owner = dbusd_names_owner(&broker->names, destination);
+
+        struct dbusd_connection* target = connection_by_id(broker, owner);
+
+        if (target == NULL) {
+            if ((header->flags & DBUS_NO_REPLY_EXPECTED) == 0)
+                reply_error(broker, connection, header,
+                            "org.freedesktop.DBus.Error.ServiceUnknown",
+                            "the destination has no owner");
+
+            return;
+        }
+
+        deliver(broker, target, connection, header, data);
+
+        return;
+    }
+
+    if (header->type == DBUS_METHOD_RETURN || header->type == DBUS_ERROR) {
+        if (destination == NULL)
+            return;
+
+        const int owner = dbusd_names_owner(&broker->names, destination);
+
+        struct dbusd_connection* target = connection_by_id(broker, owner);
+
+        if (target != NULL)
+            deliver(broker, target, connection, header, data);
+
+        return;
+    }
+
+    if (header->type == DBUS_SIGNAL) {
+        if (destination != NULL) {
+            const int owner = dbusd_names_owner(&broker->names, destination);
+
+            struct dbusd_connection* target = connection_by_id(broker, owner);
+
+            if (target != NULL)
+                deliver(broker, target, connection, header, data);
+
+            return;
+        }
+
+        const struct dbusd_signal signal = {
+            .sender    = dbusd_names_unique(&broker->names, connection->id),
+            .path      = header->path,
+            .interface = header->interface,
+            .member    = header->member,
+        };
+
+        for (int index = 0; index < DBUSD_BROKER_CONNECTIONS; ++index) {
+            struct dbusd_connection* target = &broker->connections[index];
+
+            if (!target->used || target == connection || !target->helloed)
+                continue;
+
+            if (!dbusd_matches_signal(&target->matches, &signal))
+                continue;
+
+            deliver(broker, target, connection, header, data);
+        }
+    }
+}
+
+static void deliver(struct dbusd_broker* broker, struct dbusd_connection* target,
+                    struct dbusd_connection* source, const struct dbus_header* header,
+                    const uint8_t* data) {
+    (void) broker;
+
+    const struct dbus_fields fields = {
+        .path         = header->path,
+        .interface    = header->interface,
+        .member       = header->member,
+        .error_name   = header->error_name,
+        .destination  = header->destination,
+        .sender       = dbusd_names_unique(&broker->names, source->id),
+        .signature    = header->signature,
+        .reply_serial = header->reply_serial,
+        .unix_fds     = header->unix_fds,
+    };
+
+    (void) append_message(target, header->type, header->flags, header->serial, &fields,
+                          data + header->body_offset, header->body_length);
+}
+
+/* ---- connection I/O -------------------------------------------------- */
+
+static void process_input(struct dbusd_broker*     broker,
+                          struct dbusd_connection* connection) {
+    if (!connection->authenticated) {
+        size_t consumed = 0;
+
+        if (dbus_auth_feed(&connection->auth, connection->input, connection->input_used,
+                           &consumed) != 0) {
+            close_connection(broker, connection);
+
+            return;
+        }
+
+        size_t length = 0;
+
+        const uint8_t* output = dbus_auth_output(&connection->auth, &length);
+
+        if (output != NULL && length != 0)
+            append_raw(connection, output, length);
+
+        dbus_auth_consume_output(&connection->auth, length);
+
+        memmove(connection->input, connection->input + consumed,
+                connection->input_used - consumed);
+
+        connection->input_used -= consumed;
+
+        if (connection->auth.state == DBUS_AUTH_DONE) {
+            connection->authenticated = 1;
+        }
+        else if (connection->auth.state == DBUS_AUTH_FAILED) {
+            close_connection(broker, connection);
+
+            return;
+        }
+    }
+
+    while (connection->authenticated && connection->input_used >= DBUS_HEADER_SIZE) {
+        const size_t size = declared_size(connection->input, connection->input_used);
+
+        if (size == 0 || size > sizeof connection->input ||
+            size > broker->config->max_message) {
+            close_connection(broker, connection);
+
+            return;
+        }
+
+        if (connection->input_used < size)
+            break;
+
+        struct dbus_header header;
+
+        if (dbus_header_parse(connection->input, size, &header) != 0) {
+            close_connection(broker, connection);
+
+            return;
+        }
+
+        dispatch(broker, connection, &header, connection->input, size);
+
+        memmove(connection->input, connection->input + size,
+                connection->input_used - size);
+
+        connection->input_used -= size;
+    }
+}
+
+static void handle_readable(struct dbusd_broker*     broker,
+                            struct dbusd_connection* connection) {
+    const ssize_t count = read(connection->fd, connection->input + connection->input_used,
+                               sizeof connection->input - connection->input_used);
+    if (count < 0) {
+        if (errno == EINTR || errno == EAGAIN)
+            return;
+
+        close_connection(broker, connection);
+
+        return;
+    }
+
+    if (count == 0) {
+        close_connection(broker, connection);
+
+        return;
+    }
+
+    connection->input_used += (size_t) count;
+
+    process_input(broker, connection);
+}
+
+static void handle_writable(struct dbusd_broker*     broker,
+                            struct dbusd_connection* connection) {
+    while (connection->output_sent < connection->output_used) {
+        const ssize_t count =
+            write(connection->fd, connection->output + connection->output_sent,
+                  connection->output_used - connection->output_sent);
+        if (count < 0) {
+            if (errno == EINTR)
+                continue;
+
+            if (errno == EAGAIN)
+                return;
+
+            close_connection(broker, connection);
+
+            return;
+        }
+
+        if (count == 0)
+            break;
+
+        connection->output_sent += (size_t) count;
+    }
+
+    if (connection->output_sent == connection->output_used) {
+        connection->output_sent = 0;
+        connection->output_used = 0;
+    }
+}
+
+static void accept_connection(struct dbusd_broker* broker) {
+    const int fd = accept(broker->listen_fd, NULL, NULL);
+    if (fd < 0)
+        return;
+
+    struct dbusd_connection* connection = NULL;
+
+    for (int index = 0; index < DBUSD_BROKER_CONNECTIONS; ++index) {
+        if (!broker->connections[index].used) {
+            connection = &broker->connections[index];
+
+            break;
+        }
+    }
+
+    if (connection == NULL) {
+        close(fd);
+
+        return;
+    }
+
+    memset(connection, 0, sizeof *connection);
+
+    connection->used = 1;
+    connection->fd   = fd;
+
+    char unused[DBUSD_UNIQUE_MAX] = {0};
+
+    connection->id = dbusd_names_add(&broker->names, unused, sizeof unused);
+
+    struct ucred credentials;
+    socklen_t    length = sizeof credentials;
+
+    const int valid =
+        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 &&
+        length >= sizeof credentials;
+
+    dbus_auth_init(&connection->auth, broker->guid, valid ? credentials.uid : 0, valid);
+}
+
+int dbusd_broker_run(struct dbusd_broker* broker) {
+    if (broker == NULL || broker->listen_fd < 0)
+        return -1;
+
+    broker->running = 1;
+
+    while (broker->running) {
+        struct pollfd            fds[1 + DBUSD_BROKER_CONNECTIONS];
+        struct dbusd_connection* map[DBUSD_BROKER_CONNECTIONS];
+
+        int count = 0;
+
+        fds[count].fd      = broker->listen_fd;
+        fds[count].events  = POLLIN;
+        fds[count].revents = 0;
+
+        ++count;
+
+        for (int index = 0; index < DBUSD_BROKER_CONNECTIONS; ++index) {
+            struct dbusd_connection* connection = &broker->connections[index];
+
+            if (!connection->used)
+                continue;
+
+            fds[count].fd      = connection->fd;
+            fds[count].events  = POLLIN;
+            fds[count].revents = 0;
+
+            if (connection->output_sent < connection->output_used)
+                fds[count].events |= POLLOUT;
+
+            map[count - 1] = connection;
+
+            ++count;
+        }
+
+        const int ready = poll(fds, (nfds_t) count, -1);
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+
+            return -1;
+        }
+
+        if ((fds[0].revents & POLLIN) != 0)
+            accept_connection(broker);
+
+        for (int index = 1; index < count; ++index) {
+            struct dbusd_connection* connection = map[index - 1];
+
+            if (!connection->used)
+                continue;
+
+            const short events = fds[index].revents;
+
+            if ((events & POLLIN) != 0)
+                handle_readable(broker, connection);
+
+            if (connection->used && (events & POLLOUT) != 0)
+                handle_writable(broker, connection);
+
+            if (connection->used && (events & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                close_connection(broker, connection);
+        }
+    }
+
+    return 0;
+}

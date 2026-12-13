@@ -34,3 +34,9 @@ ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic -I "$root/src" \
     "$root/tests/match_test.c" "$root/src/match.c" -o "$out/match_test"
 
 "$out/match_test"
+
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic \
+    -I "$root/src" -I "$root/vendor/astiautils/include" \
+    "$root"/src/*.c "$root/vendor/astiautils/src/yaml.c" -o "$out/dbusd"
+
+sh "$root/tests/broker_test.sh" "$out/dbusd"

@@ -49,9 +49,19 @@ services:
 `services` only maps a bus name to a `daemond` unit; `dbusd` asks daemond to
 start it and never supervises the process itself.
 
+## Running
+
+```sh
+dbusd --config /etc/dbusd/bus.yaml
+# or, for a private bus:
+dbusd --listen /tmp/bus.socket
+DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/bus.socket dbus-send --system ...
+```
+
 ## Build and test
 
-Host tests (the codec only needs a C compiler and the checked-in vectors):
+Host tests (a C compiler; the broker test also uses dbus-send/dbus-monitor
+when installed):
 
 ```sh
 sh tests/run.sh

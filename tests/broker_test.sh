@@ -1,0 +1,86 @@
+#!/bin/sh
+# Boot the broker on a private socket and drive it with the reference
+# libdbus tools.  Skipped when they are not installed.
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+binary=${1:?usage: broker_test.sh <dbusd binary>}
+
+command -v dbus-send >/dev/null 2>&1 || exit 0
+command -v dbus-monitor >/dev/null 2>&1 || exit 0
+
+work=$(mktemp -d)
+
+broker=
+monitor=
+
+cleanup() {
+    if [ -n "$monitor" ]; then
+        kill "$monitor" 2>/dev/null || true
+    fi
+    if [ -n "$broker" ]; then
+        kill "$broker" 2>/dev/null || true
+    fi
+    rm -rf "$work"
+}
+
+trap cleanup EXIT INT TERM
+
+cat >"$work/bus.yaml" <<EOF
+listen: $work/socket
+limits:
+  max_message: 1048576
+  max_connections: 8
+policy:
+  - user: root
+    allow: all
+EOF
+
+"$binary" --config "$work/bus.yaml" >"$work/broker.log" 2>&1 &
+broker=$!
+
+attempts=0
+while [ ! -S "$work/socket" ]; do
+    attempts=$((attempts + 1))
+    if [ "$attempts" -gt 100 ]; then
+        cat "$work/broker.log" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+
+address="unix:path=$work/socket"
+
+dbus-monitor --address "$address" "type='signal'" >"$work/monitor.log" 2>&1 &
+monitor=$!
+
+sleep 1
+
+names=$(dbus-send --bus="$address" --print-reply --dest=org.freedesktop.DBus \
+    /org/freedesktop/DBus org.freedesktop.DBus.ListNames)
+
+echo "$names" | grep -q "org.freedesktop.DBus" || {
+    echo "ListNames did not include the bus name:" >&2
+    echo "$names" >&2
+    exit 1
+}
+
+reply=$(dbus-send --bus="$address" --print-reply --dest=org.freedesktop.DBus \
+    /org/freedesktop/DBus org.freedesktop.DBus.RequestName \
+    string:org.astia.BrokerTest uint32:0)
+
+echo "$reply" | grep -q "uint32 1" || {
+    echo "RequestName was not granted:" >&2
+    echo "$reply" >&2
+    exit 1
+}
+
+sleep 1
+
+grep -q "NameOwnerChanged" "$work/monitor.log" || {
+    echo "the monitor did not see NameOwnerChanged:" >&2
+    cat "$work/monitor.log" >&2
+    exit 1
+}
+
+echo "dbusd broker test ok"
