@@ -63,7 +63,7 @@ for source in "$root"/src/*.c; do
         -fno-stack-protector -fno-asynchronous-unwind-tables $arch_flags \
         -ftls-model=initial-exec -nostdinc -isystem "$resource_dir/include" \
         -isystem "$sysroot/lib/include" -isystem "$sysroot/include" \
-        -I"$root/src" -Wall -Wextra -Werror \\
+        -I"$root/src" -Wall -Wextra -Werror \
         -c "$source" -o "$out/obj/$name.o"
 
     objects="$objects $out/obj/$name.o"
@@ -72,7 +72,7 @@ done
 # shellcheck disable=SC2086
 "$clang" --target="$target" -nostdlib -Wl,-Bdynamic -Wl,-pie -Wl,-e,_start \
     -Wl,--dynamic-linker=/lib/ld.astia.so -Wl,-rpath-link,"$sysroot/lib" \
-    -o "$out/bin/dbusd" "$crt0" $objects \\
+    -o "$out/bin/dbusd" "$crt0" $objects \
     "$sysroot/lib/libastiautils.so.1" "$sysroot/lib/libc.so" "$builtins"
 
 echo "dbusd: built $out/bin/dbusd"
