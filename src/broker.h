@@ -11,22 +11,36 @@
 #define DBUSD_BROKER_CONNECTIONS 32
 #define DBUSD_IO_BUFFER 16384
 #define DBUSD_SCRATCH 16384
+#define DBUSD_MAX_FDS 8
+#define DBUSD_MAX_FD_BATCHES 8
 #define DBUSD_PENDING_MAX 16
 #define DBUSD_ACTIVATION_TIMEOUT_MS 5000
 
+/* Descriptors to send with the bytes starting at `offset` of the output. */
+struct dbusd_fd_batch {
+    size_t offset;
+    int    fds[DBUSD_MAX_FDS];
+    size_t count;
+};
+
 struct dbusd_connection {
-    int                  used;
-    int                  fd;
-    int                  id;
-    int                  authenticated;
-    int                  helloed;
-    struct dbus_auth     auth;
-    struct dbusd_matches matches;
-    uint8_t              input[DBUSD_IO_BUFFER];
-    size_t               input_used;
-    uint8_t              output[DBUSD_IO_BUFFER];
-    size_t               output_used;
-    size_t               output_sent;
+    int                   used;
+    int                   fd;
+    int                   id;
+    int                   authenticated;
+    int                   helloed;
+    struct dbus_auth      auth;
+    struct dbusd_matches  matches;
+    uint8_t               input[DBUSD_IO_BUFFER];
+    size_t                input_used;
+    uint8_t               output[DBUSD_IO_BUFFER];
+    size_t                output_used;
+    size_t                output_sent;
+    int                   fd_support;
+    int                   incoming_fds[DBUSD_MAX_FDS];
+    size_t                incoming_fd_count;
+    struct dbusd_fd_batch batches[DBUSD_MAX_FD_BATCHES];
+    size_t                batch_count;
 };
 
 /* A method call waiting for its auto-started service to claim the name. */
@@ -37,6 +51,8 @@ struct dbusd_pending {
     char     service[DBUSD_NAME_MAX];
     uint8_t* message;
     size_t   size;
+    int      fds[DBUSD_MAX_FDS];
+    size_t   fd_count;
     uint64_t deadline_ms;
 };
 

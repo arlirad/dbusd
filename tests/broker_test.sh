@@ -4,7 +4,7 @@
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-binary=${1:?usage: broker_test.sh <dbusd binary> [activation helper]}
+binary=${1:?usage: broker_test.sh <dbusd binary> [activation helper] [fd helper]}
 
 command -v dbus-send >/dev/null 2>&1 || exit 0
 command -v dbus-monitor >/dev/null 2>&1 || exit 0
@@ -52,6 +52,13 @@ if [ "$#" -ge 2 ]; then
     cat >>"$work/bus.yaml" <<EOF
   - name: org.astia.AutoStart
     exec: $2 org.astia.AutoStart $work/delivered
+EOF
+fi
+
+if [ "$#" -ge 3 ]; then
+    cat >>"$work/bus.yaml" <<EOF
+  - name: org.astia.Fd
+    exec: $3 service org.astia.Fd $work/fd-marker
 EOF
 fi
 
@@ -133,6 +140,23 @@ if [ "$#" -ge 2 ]; then
 
     grep -q "delivered" "$work/delivered" || {
         echo "the auto-started service did not receive the queued call:" >&2
+        cat "$work/broker.log" >&2
+        exit 1
+    }
+fi
+
+if [ "$#" -ge 3 ]; then
+    # The fd travels through the broker to an auto-started service and back
+    # as a reply.
+    "$3" client "$address" || {
+        echo "the fd client failed" >&2
+        exit 1
+    }
+
+    sleep 1
+
+    grep -q "hello" "$work/fd-marker" || {
+        echo "the service did not receive the passed descriptor:" >&2
         cat "$work/broker.log" >&2
         exit 1
     }

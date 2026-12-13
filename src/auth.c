@@ -145,7 +145,9 @@ static void process_line(struct dbus_auth* auth) {
         reject(auth);
     }
     else if (strncmp(line, "NEGOTIATE_UNIX_FD", 17) == 0) {
-        append(auth, "ERROR\r\n");
+        auth->unix_fd = 1;
+
+        append(auth, "AGREE_UNIX_FD\r\n");
     }
     else if (strncmp(line, "ERROR", 5) == 0) {
         reject(auth);

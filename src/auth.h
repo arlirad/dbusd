@@ -25,6 +25,7 @@ struct dbus_auth {
     size_t               output_length;
     size_t               output_sent;
     int                  external_challenge;
+    int                  unix_fd;
 };
 
 void dbus_auth_init(struct dbus_auth* auth, const char* guid, uint32_t peer_uid,

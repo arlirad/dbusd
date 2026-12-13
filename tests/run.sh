@@ -45,7 +45,12 @@ if pkg-config --exists dbus-1 2>/dev/null; then
         "$root/tests/activation_service.c" $(pkg-config --cflags --libs dbus-1) \
         -o "$out/activation_service"
 
-    sh "$root/tests/broker_test.sh" "$out/dbusd" "$out/activation_service"
+    ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic \
+        "$root/tests/fd_helper.c" $(pkg-config --cflags --libs dbus-1) \
+        -o "$out/fd_helper"
+
+    sh "$root/tests/broker_test.sh" "$out/dbusd" "$out/activation_service" \
+        "$out/fd_helper"
 else
     sh "$root/tests/broker_test.sh" "$out/dbusd"
 fi

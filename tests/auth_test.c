@@ -145,8 +145,26 @@ static void test_byte_at_a_time(void) {
     CHECK(strcmp(reply, "OK 0123456789abcdef0123456789abcdef\r\n") == 0);
 }
 
+static void test_unix_fd_negotiation(void) {
+    struct dbus_auth auth;
+
+    dbus_auth_init(&auth, guid, 1000, 1);
+
+    char reply[64];
+
+    feed(&auth, "\0AUTH EXTERNAL 31303030\r\n", 25);
+    take(&auth, reply, sizeof reply);
+    CHECK(strcmp(reply, "OK 0123456789abcdef0123456789abcdef\r\n") == 0);
+
+    feed(&auth, "NEGOTIATE_UNIX_FD\r\n", 19);
+    take(&auth, reply, sizeof reply);
+    CHECK(strcmp(reply, "AGREE_UNIX_FD\r\n") == 0);
+    CHECK(auth.unix_fd == 1);
+}
+
 int main(void) {
     test_external_accepts_the_peer_uid();
+    test_unix_fd_negotiation();
     test_external_rejects_a_claimed_uid();
     test_external_needs_peer_credentials();
     test_external_challenge();

@@ -9,6 +9,7 @@
 #include <sys/wait.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -34,6 +35,13 @@ static void store_u32(uint8_t* data, uint32_t value) {
     data[1] = (uint8_t) (value >> 8);
     data[2] = (uint8_t) (value >> 16);
     data[3] = (uint8_t) (value >> 24);
+}
+
+static void close_fds(const int* fds, size_t count) {
+    for (size_t index = 0; index < count; ++index) {
+        if (fds[index] >= 0)
+            close(fds[index]);
+    }
 }
 
 /* Total size the fixed header declares, even before the body arrived. */
@@ -151,6 +159,30 @@ static void close_connection(struct dbusd_broker*     broker,
     }
 
     dbusd_matches_clear(&connection->matches);
+
+    close_fds(connection->incoming_fds, connection->incoming_fd_count);
+
+    connection->incoming_fd_count = 0;
+
+    for (size_t index = 0; index < connection->batch_count; ++index) {
+        close_fds(connection->batches[index].fds, connection->batches[index].count);
+    }
+
+    connection->batch_count = 0;
+
+    for (size_t index = 0; index < DBUSD_PENDING_MAX; ++index) {
+        struct dbusd_pending* pending = &broker->pending[index];
+
+        if (!pending->used || pending->caller_id != connection->id)
+            continue;
+
+        close_fds(pending->fds, pending->fd_count);
+        free(pending->message);
+
+        *pending = (struct dbusd_pending){0};
+
+        --broker->pending_count;
+    }
 
     if (connection->fd >= 0)
         close(connection->fd);
@@ -362,7 +394,7 @@ static int activation_pending(struct dbusd_broker* broker, const char* name) {
 static int queue_activation(struct dbusd_broker*      broker,
                             struct dbusd_connection*  connection,
                             const struct dbus_header* header, const uint8_t* data,
-                            const char* service) {
+                            const char* service, int* fds, size_t fd_count) {
     struct dbusd_pending* slot = NULL;
 
     for (size_t index = 0; index < DBUSD_PENDING_MAX; ++index) {
@@ -398,6 +430,11 @@ static int queue_activation(struct dbusd_broker*      broker,
     slot->message       = message;
     slot->size          = written;
     slot->deadline_ms   = now_ms() + DBUSD_ACTIVATION_TIMEOUT_MS;
+    slot->fd_count      = fd_count;
+
+    for (size_t index = 0; index < fd_count; ++index) {
+        slot->fds[index] = fds[index];
+    }
 
     snprintf(slot->service, sizeof slot->service, "%s", service);
 
@@ -414,7 +451,25 @@ static void flush_activation(struct dbusd_broker* broker, const char* name,
         if (!pending->used || strcmp(pending->service, name) != 0)
             continue;
 
+        const size_t start = owner->output_used;
+
         append_raw(owner, pending->message, pending->size);
+
+        if (pending->fd_count != 0 && owner->fd_support &&
+            owner->batch_count < DBUSD_MAX_FD_BATCHES) {
+            struct dbusd_fd_batch* batch = &owner->batches[owner->batch_count++];
+
+            batch->offset = start;
+            batch->count  = pending->fd_count;
+
+            for (size_t fd = 0; fd < pending->fd_count; ++fd) {
+                batch->fds[fd] = pending->fds[fd];
+            }
+        }
+        else {
+            close_fds(pending->fds, pending->fd_count);
+        }
+
         free(pending->message);
 
         *pending = (struct dbusd_pending){0};
@@ -1036,10 +1091,11 @@ static void handle_bus_call(struct dbusd_broker*      broker,
 
 static void deliver(struct dbusd_broker* broker, struct dbusd_connection* target,
                     struct dbusd_connection* source, const struct dbus_header* header,
-                    const uint8_t* data);
+                    const uint8_t* data, int* fds, size_t fd_count);
 
 static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* connection,
-                     const struct dbus_header* header, const uint8_t* data, size_t size) {
+                     const struct dbus_header* header, const uint8_t* data, size_t size,
+                     int* fds, size_t fd_count) {
     (void) size;
 
     const char* destination = header->destination;
@@ -1052,12 +1108,15 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
 
         if (to_bus || (destination == NULL && header->path != NULL &&
                        strcmp(header->path, DBUSD_BUS_PATH) == 0)) {
+            close_fds(fds, fd_count);
             handle_bus_call(broker, connection, header, data);
 
             return;
         }
 
         if (!policy_allows(broker, connection, DBUSD_ALLOW_SEND, destination)) {
+            close_fds(fds, fd_count);
+
             if ((header->flags & DBUS_NO_REPLY_EXPECTED) == 0)
                 reply_error(broker, connection, header,
                             "org.freedesktop.DBus.Error.AccessDenied",
@@ -1077,14 +1136,16 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
             if (service != NULL && (header->flags & DBUS_NO_AUTO_START) == 0) {
                 const int pending_before = activation_pending(broker, destination);
 
-                if (queue_activation(broker, connection, header, data, destination) ==
-                    0) {
+                if (queue_activation(broker, connection, header, data, destination, fds,
+                                     fd_count) == 0) {
                     if (!pending_before)
                         (void) spawn_service(broker, service);
 
                     return;
                 }
             }
+
+            close_fds(fds, fd_count);
 
             if ((header->flags & DBUS_NO_REPLY_EXPECTED) == 0)
                 reply_error(broker, connection, header,
@@ -1095,6 +1156,8 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
         }
 
         if (!policy_allows(broker, target, DBUSD_ALLOW_RECEIVE, destination)) {
+            close_fds(fds, fd_count);
+
             if ((header->flags & DBUS_NO_REPLY_EXPECTED) == 0)
                 reply_error(broker, connection, header,
                             "org.freedesktop.DBus.Error.AccessDenied",
@@ -1103,17 +1166,18 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
             return;
         }
 
-        deliver(broker, target, connection, header, data);
+        deliver(broker, target, connection, header, data, fds, fd_count);
 
         return;
     }
 
     if (header->type == DBUS_METHOD_RETURN || header->type == DBUS_ERROR) {
-        if (destination == NULL)
-            return;
+        if (destination == NULL ||
+            !policy_allows(broker, connection, DBUSD_ALLOW_SEND, destination)) {
+            close_fds(fds, fd_count);
 
-        if (!policy_allows(broker, connection, DBUSD_ALLOW_SEND, destination))
             return;
+        }
 
         const int owner = dbusd_names_owner(&broker->names, destination);
 
@@ -1121,14 +1185,19 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
 
         if (target != NULL &&
             policy_allows(broker, target, DBUSD_ALLOW_RECEIVE, destination))
-            deliver(broker, target, connection, header, data);
+            deliver(broker, target, connection, header, data, fds, fd_count);
+        else
+            close_fds(fds, fd_count);
 
         return;
     }
 
     if (header->type == DBUS_SIGNAL) {
-        if (!policy_allows(broker, connection, DBUSD_ALLOW_SEND, destination))
+        if (!policy_allows(broker, connection, DBUSD_ALLOW_SEND, destination)) {
+            close_fds(fds, fd_count);
+
             return;
+        }
 
         if (destination != NULL) {
             const int owner = dbusd_names_owner(&broker->names, destination);
@@ -1137,7 +1206,9 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
 
             if (target != NULL &&
                 policy_allows(broker, target, DBUSD_ALLOW_RECEIVE, destination))
-                deliver(broker, target, connection, header, data);
+                deliver(broker, target, connection, header, data, fds, fd_count);
+            else
+                close_fds(fds, fd_count);
 
             return;
         }
@@ -1161,8 +1232,20 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
             if (!dbusd_matches_signal(&target->matches, &signal))
                 continue;
 
-            deliver(broker, target, connection, header, data);
+            int    copies[DBUSD_MAX_FDS];
+            size_t copies_count = 0;
+
+            for (size_t fd = 0; fd < fd_count; ++fd) {
+                copies[fd] = dup(fds[fd]);
+
+                if (copies[fd] >= 0)
+                    ++copies_count;
+            }
+
+            deliver(broker, target, connection, header, data, copies, copies_count);
         }
+
+        close_fds(fds, fd_count);
     }
 }
 
@@ -1188,12 +1271,41 @@ static int build_delivery(struct dbusd_broker* broker, struct dbusd_connection* 
 
 static void deliver(struct dbusd_broker* broker, struct dbusd_connection* target,
                     struct dbusd_connection* source, const struct dbus_header* header,
-                    const uint8_t* data) {
-    size_t written = 0;
+                    const uint8_t* data, int* fds, size_t fd_count) {
+    if (fd_count != 0 && !target->fd_support) {
+        close_fds(fds, fd_count);
 
-    if (build_delivery(broker, source, header, data, target->output + target->output_used,
-                       sizeof target->output - target->output_used, &written) == 0)
-        target->output_used += written;
+        return;
+    }
+
+    const size_t start   = target->output_used;
+    size_t       written = 0;
+
+    if (build_delivery(broker, source, header, data, target->output + start,
+                       sizeof target->output - start, &written) != 0) {
+        close_fds(fds, fd_count);
+
+        return;
+    }
+
+    if (fd_count != 0) {
+        if (target->batch_count == DBUSD_MAX_FD_BATCHES) {
+            close_fds(fds, fd_count);
+
+            return;
+        }
+
+        struct dbusd_fd_batch* batch = &target->batches[target->batch_count++];
+
+        batch->offset = start;
+        batch->count  = fd_count;
+
+        for (size_t index = 0; index < fd_count; ++index) {
+            batch->fds[index] = fds[index];
+        }
+    }
+
+    target->output_used += written;
 }
 
 /* ---- connection I/O -------------------------------------------------- */
@@ -1226,6 +1338,7 @@ static void process_input(struct dbusd_broker*     broker,
 
         if (connection->auth.state == DBUS_AUTH_DONE) {
             connection->authenticated = 1;
+            connection->fd_support    = connection->auth.unix_fd;
         }
         else if (connection->auth.state == DBUS_AUTH_FAILED) {
             close_connection(broker, connection);
@@ -1255,7 +1368,26 @@ static void process_input(struct dbusd_broker*     broker,
             return;
         }
 
-        dispatch(broker, connection, &header, connection->input, size);
+        int    fds[DBUSD_MAX_FDS];
+        size_t fd_count = header.unix_fds;
+
+        if (fd_count != 0) {
+            if (!connection->fd_support || fd_count > connection->incoming_fd_count ||
+                fd_count > DBUSD_MAX_FDS) {
+                close_connection(broker, connection);
+
+                return;
+            }
+
+            memcpy(fds, connection->incoming_fds, fd_count * sizeof(int));
+            memmove(connection->incoming_fds, connection->incoming_fds + fd_count,
+                    (connection->incoming_fd_count - fd_count) * sizeof(int));
+
+            connection->incoming_fd_count -= fd_count;
+        }
+
+        dispatch(broker, connection, &header, connection->input, size,
+                 fd_count != 0 ? fds : NULL, fd_count);
 
         memmove(connection->input, connection->input + size,
                 connection->input_used - size);
@@ -1264,10 +1396,61 @@ static void process_input(struct dbusd_broker*     broker,
     }
 }
 
+static ssize_t receive(struct dbusd_connection* connection, uint8_t* buffer,
+                       size_t capacity) {
+    struct iovec vector = {.iov_base = buffer, .iov_len = capacity};
+
+    union {
+        struct cmsghdr header;
+        uint8_t        data[CMSG_SPACE(sizeof(int) * DBUSD_MAX_FDS)];
+    } control;
+
+    memset(&control, 0, sizeof control);
+    memset(&control, 0, 0);
+
+    struct msghdr message;
+
+    memset(&message, 0, sizeof message);
+
+    message.msg_iov        = &vector;
+    message.msg_iovlen     = 1;
+    message.msg_control    = control.data;
+    message.msg_controllen = sizeof control.data;
+
+    const ssize_t count = recvmsg(connection->fd, &message, 0);
+
+    if (count < 0)
+        return count;
+
+    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message); cmsg != NULL;
+         cmsg                 = CMSG_NXTHDR(&message, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+            cmsg->cmsg_len < CMSG_LEN(0))
+            continue;
+
+        const size_t received = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+
+        const int* fds = (const int*) CMSG_DATA(cmsg);
+
+        for (size_t index = 0; index < received; ++index) {
+            if (!connection->fd_support ||
+                connection->incoming_fd_count == DBUSD_MAX_FDS) {
+                close(fds[index]);
+
+                continue;
+            }
+
+            connection->incoming_fds[connection->incoming_fd_count++] = fds[index];
+        }
+    }
+
+    return count;
+}
+
 static void handle_readable(struct dbusd_broker*     broker,
                             struct dbusd_connection* connection) {
-    const ssize_t count = read(connection->fd, connection->input + connection->input_used,
-                               sizeof connection->input - connection->input_used);
+    const ssize_t count = receive(connection, connection->input + connection->input_used,
+                                  sizeof connection->input - connection->input_used);
     if (count < 0) {
         if (errno == EINTR || errno == EAGAIN)
             return;
@@ -1291,9 +1474,68 @@ static void handle_readable(struct dbusd_broker*     broker,
 static void handle_writable(struct dbusd_broker*     broker,
                             struct dbusd_connection* connection) {
     while (connection->output_sent < connection->output_used) {
-        const ssize_t count =
-            write(connection->fd, connection->output + connection->output_sent,
-                  connection->output_used - connection->output_sent);
+        struct dbusd_fd_batch* batch = NULL;
+
+        size_t limit = connection->output_used - connection->output_sent;
+
+        for (size_t index = 0; index < connection->batch_count; ++index) {
+            const size_t offset = connection->batches[index].offset;
+
+            if (offset == connection->output_sent)
+                batch = &connection->batches[index];
+            else if (offset > connection->output_sent &&
+                     offset - connection->output_sent < limit)
+                limit = offset - connection->output_sent;
+        }
+
+        ssize_t count = 0;
+
+        if (batch != NULL) {
+            struct iovec vector = {
+                .iov_base = connection->output + connection->output_sent,
+                .iov_len  = limit,
+            };
+
+            union {
+                struct cmsghdr header;
+                uint8_t        data[CMSG_SPACE(sizeof(int) * DBUSD_MAX_FDS)];
+            } control;
+
+            memset(&control, 0, sizeof control);
+
+            struct msghdr message;
+
+            memset(&message, 0, sizeof message);
+
+            message.msg_iov        = &vector;
+            message.msg_iovlen     = 1;
+            message.msg_control    = control.data;
+            message.msg_controllen = CMSG_SPACE(batch->count * sizeof(int));
+
+            struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message);
+
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type  = SCM_RIGHTS;
+            cmsg->cmsg_len   = CMSG_LEN(batch->count * sizeof(int));
+
+            memcpy(CMSG_DATA(cmsg), batch->fds, batch->count * sizeof(int));
+
+            count = sendmsg(connection->fd, &message, 0);
+            if (count > 0) {
+                close_fds(batch->fds, batch->count);
+
+                for (size_t index = 0; index < connection->batch_count - 1; ++index) {
+                    connection->batches[index] = connection->batches[index + 1];
+                }
+
+                --connection->batch_count;
+            }
+        }
+        else {
+            count = write(connection->fd, connection->output + connection->output_sent,
+                          limit);
+        }
+
         if (count < 0) {
             if (errno == EINTR)
                 continue;
