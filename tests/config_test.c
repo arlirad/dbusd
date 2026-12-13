@@ -52,7 +52,7 @@ static void test_full_document(void) {
                        "      - org.astia.*\n"
                        "services:\n"
                        "  - name: org.astia.networkd\n"
-                       "    unit: networkd\n";
+                       "    exec: /sbin/networkd\n";
 
     struct dbusd_config config;
 
@@ -77,7 +77,7 @@ static void test_full_document(void) {
 
     CHECK(config.service_count == 1);
     CHECK(strcmp(config.services[0].name, "org.astia.networkd") == 0);
-    CHECK(strcmp(config.services[0].unit, "networkd") == 0);
+    CHECK(strcmp(config.services[0].exec, "/sbin/networkd") == 0);
 }
 
 static void expect_error(const char* text, const char* needle) {
@@ -97,7 +97,7 @@ static void test_rejections(void) {
     expect_error("policy:\n  - allow: all\n", "no 'user'");
     expect_error("policy:\n  - user: root\n    allow:\n      - explode\n",
                  "unknown permission");
-    expect_error("services:\n  - name: org.astia.x\n", "needs 'name' and 'unit'");
+    expect_error("services:\n  - name: org.astia.x\n", "needs 'name' and 'exec'");
     expect_error("policy:\n  - user: root\n    allow: [send]\n", "flow collections");
 }
 

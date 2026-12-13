@@ -121,8 +121,63 @@ static void test_validation(void) {
     CHECK(!dbusd_unique_valid(":a.b"));
 }
 
+static void test_queue(void) {
+    struct dbusd_names names;
+
+    dbusd_names_init(&names);
+
+    char unused[DBUSD_UNIQUE_MAX];
+
+    const int a = dbusd_names_add(&names, unused, sizeof unused);
+    const int b = dbusd_names_add(&names, unused, sizeof unused);
+    const int c = dbusd_names_add(&names, unused, sizeof unused);
+
+    uint32_t result = 0;
+
+    CHECK(dbusd_names_request(&names, a, "org.astia.Queue", 0, &result) == 0);
+    CHECK(result == DBUSD_REQUEST_PRIMARY_OWNER);
+
+    CHECK(dbusd_names_request(&names, b, "org.astia.Queue", 0, &result) == 0);
+    CHECK(result == DBUSD_REQUEST_IN_QUEUE);
+    CHECK(dbusd_names_request(&names, b, "org.astia.Queue", 0, &result) == 0);
+    CHECK(result == DBUSD_REQUEST_IN_QUEUE);
+
+    // The next owner is promoted when the current one releases.
+    CHECK(dbusd_names_release(&names, a, "org.astia.Queue", &result) == 0);
+    CHECK(result == DBUSD_RELEASE_RELEASED);
+    CHECK(dbusd_names_owner(&names, "org.astia.Queue") == b);
+
+    // A queued request can withdraw.
+    CHECK(dbusd_names_request(&names, c, "org.astia.Queue", 0, &result) == 0);
+    CHECK(result == DBUSD_REQUEST_IN_QUEUE);
+    CHECK(dbusd_names_release(&names, c, "org.astia.Queue", &result) == 0);
+    CHECK(result == DBUSD_RELEASE_NOT_OWNER);
+
+    CHECK(dbusd_names_request(&names, b, "org.astia.Queue", 0, &result) == 0);
+    CHECK(result == DBUSD_REQUEST_ALREADY_OWNER);
+
+    // DO_NOT_QUEUE reports EXISTS instead of joining.
+    CHECK(dbusd_names_request(&names, a, "org.astia.Queue", DBUSD_NAME_DO_NOT_QUEUE,
+                              &result) == 0);
+    CHECK(result == DBUSD_REQUEST_EXISTS);
+
+    // Removing the owner promotes the queued connection and drops it from
+    // the queue.
+    CHECK(dbusd_names_request(&names, a, "org.astia.Queue", 0, &result) == 0);
+    CHECK(result == DBUSD_REQUEST_IN_QUEUE);
+
+    dbusd_names_remove(&names, b);
+    CHECK(dbusd_names_owner(&names, "org.astia.Queue") == a);
+
+    char owned[4][DBUSD_NAME_MAX];
+
+    CHECK(dbusd_names_owned_by(&names, a, owned, 4) == 1);
+    CHECK(strcmp(owned[0], "org.astia.Queue") == 0);
+}
+
 int main(void) {
     test_connections();
+    test_queue();
     test_ownership();
     test_list();
     test_validation();

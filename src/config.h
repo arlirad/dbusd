@@ -29,11 +29,11 @@ struct dbusd_policy {
     size_t                name_count;
 };
 
-/* A bus name mapped to a daemond unit.  dbusd asks daemond to start the unit;
- * it never supervises the process itself. */
+/* A bus name mapped to the command that provides it.  dbusd starts the
+ * service itself (D-Bus activation); daemond is not involved. */
 struct dbusd_service {
     char name[DBUSD_NAME_MAX];
-    char unit[DBUSD_UNIT_MAX];
+    char exec[DBUSD_PATH_MAX];
 };
 
 struct dbusd_config {

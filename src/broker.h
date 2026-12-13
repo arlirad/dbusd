@@ -33,6 +33,7 @@ struct dbusd_broker {
     struct dbusd_names         names;
     struct dbusd_connection    connections[DBUSD_BROKER_CONNECTIONS];
     char                       guid[33];
+    char                       address[DBUSD_PATH_MAX];
     uint32_t                   next_serial;
     int                        running;
     uint32_t                   policy_uid[DBUSD_MAX_POLICIES];

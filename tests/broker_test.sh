@@ -43,6 +43,9 @@ policy:
       - own
     names:
       - org.astia.*
+services:
+  - name: org.astia.Activated
+    exec: echo started > $work/activated; sleep 2
 EOF
 
 "$binary" --config "$work/bus.yaml" >"$work/broker.log" 2>&1 &
@@ -94,7 +97,23 @@ echo "$denied" | grep -q "AccessDenied" || {
     exit 1
 }
 
+started=$(dbus-send --bus="$address" --print-reply --dest=org.freedesktop.DBus \
+    /org/freedesktop/DBus org.freedesktop.DBus.StartServiceByName \
+    string:org.astia.Activated uint32:0)
+
+echo "$started" | grep -q "uint32 1" || {
+    echo "StartServiceByName did not start the service:" >&2
+    echo "$started" >&2
+    exit 1
+}
+
 sleep 1
+
+grep -q "started" "$work/activated" || {
+    echo "the activated service did not run:" >&2
+    cat "$work/broker.log" >&2
+    exit 1
+}
 
 grep -q "NameOwnerChanged" "$work/monitor.log" || {
     echo "the monitor did not see NameOwnerChanged:" >&2

@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 
 #include <errno.h>
 #include <poll.h>
@@ -105,6 +106,9 @@ static int append_message(struct dbusd_connection* connection, uint8_t type,
 static void emit_name_owner_changed(struct dbusd_broker* broker, const char* name,
                                     const char* old_owner, const char* new_owner);
 
+static void owner_changed(struct dbusd_broker* broker, const char* name,
+                          const char* old_unique, int new_owner);
+
 static void close_connection(struct dbusd_broker*     broker,
                              struct dbusd_connection* connection) {
     if (!connection->used)
@@ -119,9 +123,20 @@ static void close_connection(struct dbusd_broker*     broker,
 
     const int helloed = connection->helloed;
 
+    char owned[DBUSD_MAX_WELL_KNOWN][DBUSD_NAME_MAX];
+
+    const size_t owned_count =
+        dbusd_names_owned_by(&broker->names, connection->id, owned, DBUSD_MAX_WELL_KNOWN);
+
     connection->used = 0;
 
     dbusd_names_remove(&broker->names, connection->id);
+
+    for (size_t index = 0; index < owned_count; ++index) {
+        owner_changed(broker, owned[index], unique,
+                      dbusd_names_owner(&broker->names, owned[index]));
+    }
+
     dbusd_matches_clear(&connection->matches);
 
     if (connection->fd >= 0)
@@ -263,12 +278,54 @@ int dbusd_broker_listen(struct dbusd_broker* broker, const char* path) {
 
     broker->listen_fd = fd;
 
+    snprintf(broker->address, sizeof broker->address, "%s", path);
+
     return 0;
 }
 
 void dbusd_broker_stop(struct dbusd_broker* broker) {
     if (broker != NULL)
         broker->running = 0;
+}
+
+/* ---- services -------------------------------------------------------- */
+
+static int spawn_service(struct dbusd_broker*        broker,
+                         const struct dbusd_service* service) {
+    const pid_t child = fork();
+    if (child < 0)
+        return -1;
+
+    if (child != 0)
+        return 0;
+
+    // The service must not inherit the bus's sockets.
+    close(broker->listen_fd);
+
+    for (int index = 0; index < DBUSD_BROKER_CONNECTIONS; ++index) {
+        if (broker->connections[index].used)
+            close(broker->connections[index].fd);
+    }
+
+    char address[DBUSD_PATH_MAX + 32];
+
+    snprintf(address, sizeof address, "unix:path=%s", broker->address);
+    setenv("DBUS_SYSTEM_BUS_ADDRESS", address, 1);
+    setenv("DBUS_SESSION_BUS_ADDRESS", address, 1);
+
+    execl("/bin/sh", "sh", "-c", service->exec, (char*) NULL);
+
+    _exit(127);
+}
+
+static const struct dbusd_service* service_named(struct dbusd_broker* broker,
+                                                 const char*          name) {
+    for (size_t index = 0; index < broker->config->service_count; ++index) {
+        if (strcmp(broker->config->services[index].name, name) == 0)
+            return &broker->config->services[index];
+    }
+
+    return NULL;
 }
 
 /* ---- policy ---------------------------------------------------------- */
@@ -451,6 +508,18 @@ static void send_name_signal(struct dbusd_broker*     broker,
                           broker->scratch, (uint32_t) writer.offset);
 }
 
+static void owner_changed(struct dbusd_broker* broker, const char* name,
+                          const char* old_unique, int new_owner) {
+    const char* new_unique = dbusd_names_unique(&broker->names, new_owner);
+
+    emit_name_owner_changed(broker, name, old_unique != NULL ? old_unique : "",
+                            new_unique != NULL ? new_unique : "");
+
+    struct dbusd_connection* connection = connection_by_id(broker, new_owner);
+    if (connection != NULL)
+        send_name_signal(broker, connection, "NameAcquired", name);
+}
+
 static void broadcast_signal(struct dbusd_broker*      broker,
                              const struct dbus_fields* fields, const void* body,
                              uint32_t body_length) {
@@ -592,8 +661,8 @@ static void handle_release_name(struct dbusd_broker*      broker,
     if (result == DBUSD_RELEASE_RELEASED) {
         const char* unique = dbusd_names_unique(&broker->names, connection->id);
 
-        emit_name_owner_changed(broker, name, unique != NULL ? unique : "", "");
         send_name_signal(broker, connection, "NameLost", name);
+        owner_changed(broker, name, unique, dbusd_names_owner(&broker->names, name));
     }
 
     reply_u32(broker, connection, header, result);
@@ -778,9 +847,45 @@ static void handle_bus_call(struct dbusd_broker*      broker,
         reply_string(broker, connection, header, "s", broker->guid);
     }
     else if (strcmp(member, "StartServiceByName") == 0) {
-        reply_error(broker, connection, header,
-                    "org.freedesktop.DBus.Error.ServiceUnknown",
-                    "activation is handled by daemond (not wired yet)");
+        struct dbus_reader reader;
+        const char*        name  = NULL;
+        uint32_t           flags = 0;
+
+        body_reader(&reader, header, data);
+
+        if (dbus_reader_string(&reader, &name) != 0 ||
+            dbus_reader_u32(&reader, &flags) != 0) {
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "expected a name and flags");
+
+            return;
+        }
+
+        if (dbusd_names_owner(&broker->names, name) != 0) {
+            reply_u32(broker, connection, header, 2); // already running
+
+            return;
+        }
+
+        const struct dbusd_service* service = service_named(broker, name);
+        if (service == NULL) {
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.ServiceUnknown",
+                        "the name has no owner and no configured service");
+
+            return;
+        }
+
+        if (spawn_service(broker, service) != 0) {
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.Spawn.Failed",
+                        "cannot start the service");
+
+            return;
+        }
+
+        reply_u32(broker, connection, header, 1); // started
     }
     else {
         reply_error(broker, connection, header,
@@ -1130,6 +1235,11 @@ int dbusd_broker_run(struct dbusd_broker* broker) {
                 continue;
 
             return -1;
+        }
+
+        int child_status = 0;
+
+        while (waitpid(-1, &child_status, WNOHANG) > 0) {
         }
 
         if ((fds[0].revents & POLLIN) != 0)

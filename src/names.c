@@ -100,6 +100,23 @@ int dbusd_names_add(struct dbusd_names* names, char* unique, size_t capacity) {
     return 0;
 }
 
+static void promote(struct well_known* entry) {
+    if (entry->queue_count == 0) {
+        entry->owner = 0;
+        entry->flags = 0;
+
+        return;
+    }
+
+    entry->owner = entry->queue[0].id;
+    entry->flags = entry->queue[0].flags;
+
+    memmove(&entry->queue[0], &entry->queue[1],
+            (entry->queue_count - 1) * sizeof entry->queue[0]);
+
+    --entry->queue_count;
+}
+
 void dbusd_names_remove(struct dbusd_names* names, int id) {
     if (id <= 0 || id > DBUSD_MAX_CONNECTIONS || !names->connections[id].used)
         return;
@@ -108,10 +125,27 @@ void dbusd_names_remove(struct dbusd_names* names, int id) {
     names->connections[id].unique[0] = '\0';
 
     for (size_t index = 0; index < DBUSD_MAX_WELL_KNOWN; ++index) {
-        if (names->names[index].owner == id) {
-            names->names[index].owner   = 0;
-            names->names[index].name[0] = '\0';
-            names->names[index].flags   = 0;
+        struct well_known* entry = &names->names[index];
+
+        if (entry->owner == id) {
+            promote(entry);
+
+            if (entry->owner == 0) {
+                entry->name[0] = '\0';
+                entry->flags   = 0;
+            }
+
+            continue;
+        }
+
+        for (size_t queued = 0; queued < entry->queue_count; ++queued) {
+            if (entry->queue[queued].id != id)
+                continue;
+
+            memmove(&entry->queue[queued], &entry->queue[queued + 1],
+                    (entry->queue_count - queued - 1) * sizeof entry->queue[0]);
+            --entry->queue_count;
+            break;
         }
     }
 }
@@ -207,8 +241,28 @@ int dbusd_names_request(struct dbusd_names* names, int id, const char* name,
         return 0;
     }
 
-    *result = (flags & DBUSD_NAME_DO_NOT_QUEUE) != 0 ? DBUSD_REQUEST_EXISTS
-                                                     : DBUSD_REQUEST_IN_QUEUE;
+    if ((flags & DBUSD_NAME_DO_NOT_QUEUE) != 0) {
+        *result = DBUSD_REQUEST_EXISTS;
+
+        return 0;
+    }
+
+    for (size_t index = 0; index < entry->queue_count; ++index) {
+        if (entry->queue[index].id == id) {
+            *result = DBUSD_REQUEST_IN_QUEUE;
+
+            return 0;
+        }
+    }
+
+    if (entry->queue_count < DBUSD_NAME_QUEUE_MAX) {
+        entry->queue[entry->queue_count].id    = id;
+        entry->queue[entry->queue_count].flags = flags & DBUSD_NAME_ALLOW_REPLACEMENT;
+
+        ++entry->queue_count;
+    }
+
+    *result = DBUSD_REQUEST_IN_QUEUE;
 
     return 0;
 }
@@ -226,15 +280,27 @@ int dbusd_names_release(struct dbusd_names* names, int id, const char* name,
     }
 
     if (entry->owner != id) {
+        for (size_t index = 0; index < entry->queue_count; ++index) {
+            if (entry->queue[index].id != id)
+                continue;
+
+            memmove(&entry->queue[index], &entry->queue[index + 1],
+                    (entry->queue_count - index - 1) * sizeof entry->queue[0]);
+            --entry->queue_count;
+            break;
+        }
+
         *result = DBUSD_RELEASE_NOT_OWNER;
 
         return 0;
     }
 
-    entry->name[0] = '\0';
-    entry->owner   = 0;
-    entry->flags   = 0;
-    *result        = DBUSD_RELEASE_RELEASED;
+    promote(entry);
+
+    if (entry->owner == 0)
+        entry->name[0] = '\0';
+
+    *result = DBUSD_RELEASE_RELEASED;
 
     return 0;
 }
@@ -252,6 +318,20 @@ size_t dbusd_names_list(const struct dbusd_names* names, char list[][DBUSD_NAME_
 
     for (size_t index = 0; index < DBUSD_MAX_WELL_KNOWN && written < capacity; ++index) {
         if (names->names[index].name[0] == '\0')
+            continue;
+
+        snprintf(list[written++], DBUSD_NAME_MAX, "%s", names->names[index].name);
+    }
+
+    return written;
+}
+
+size_t dbusd_names_owned_by(const struct dbusd_names* names, int id,
+                            char list[][DBUSD_NAME_MAX], size_t capacity) {
+    size_t written = 0;
+
+    for (size_t index = 0; index < DBUSD_MAX_WELL_KNOWN && written < capacity; ++index) {
+        if (names->names[index].name[0] == '\0' || names->names[index].owner != id)
             continue;
 
         snprintf(list[written++], DBUSD_NAME_MAX, "%s", names->names[index].name);

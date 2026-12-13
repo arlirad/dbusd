@@ -7,6 +7,7 @@
 #define DBUSD_MAX_WELL_KNOWN 128
 #define DBUSD_NAME_MAX 256
 #define DBUSD_UNIQUE_MAX 16
+#define DBUSD_NAME_QUEUE_MAX 16
 
 /* RequestName flags and results (D-Bus values). */
 enum {
@@ -24,6 +25,11 @@ enum {
     DBUSD_RELEASE_NON_EXISTENT = 3,
 };
 
+struct dbusd_queued {
+    int      id;
+    uint32_t flags;
+};
+
 /* Unique names (:1.N) and well-known name ownership.  Connections are
  * identified by a small integer id; id 0 is never valid. */
 struct dbusd_names {
@@ -33,9 +39,11 @@ struct dbusd_names {
     } connections[DBUSD_MAX_CONNECTIONS + 1];
 
     struct well_known {
-        char     name[DBUSD_NAME_MAX];
-        int      owner;
-        uint32_t flags;
+        char                name[DBUSD_NAME_MAX];
+        int                 owner;
+        uint32_t            flags;
+        struct dbusd_queued queue[DBUSD_NAME_QUEUE_MAX];
+        size_t              queue_count;
     } names[DBUSD_MAX_WELL_KNOWN];
 
     int next_unique;
@@ -59,6 +67,11 @@ int dbusd_names_request(struct dbusd_names* names, int id, const char* name,
 
 int dbusd_names_release(struct dbusd_names* names, int id, const char* name,
                         uint32_t* result);
+
+/* Well-known names a connection currently owns.  Returns the number written
+ * (bounded by capacity). */
+size_t dbusd_names_owned_by(const struct dbusd_names* names, int id,
+                            char list[][DBUSD_NAME_MAX], size_t capacity);
 
 /* Every published name (unique and well-known), bounded by capacity.
  * Returns the number written. */

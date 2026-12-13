@@ -43,11 +43,13 @@ policy:
     names: ["org.astia.*"]
 services:
   - name: org.astia.networkd
-    unit: networkd
+    exec: /sbin/networkd
 ```
 
-`services` only maps a bus name to a `daemond` unit; `dbusd` asks daemond to
-start it and never supervises the process itself.
+`services` maps a bus name to the command that provides it.  D-Bus
+activation belongs to the bus: `dbusd` starts the service (handing it the bus
+address) and reaps it, while daemond supervises everything that does not need
+the bus.
 
 The policy list is enforced for owning a name, sending and receiving.  A
 connection matches an entry by uid (`user:` takes a name, a numeric uid or

@@ -225,8 +225,8 @@ static int parse_services(const struct yaml_value* list, struct dbusd_config* co
                                 error_size) != 0)
                     return -1;
             }
-            else if (strcmp(key, "unit") == 0) {
-                if (copy_scalar(service->unit, sizeof service->unit, entry, key, error,
+            else if (strcmp(key, "exec") == 0) {
+                if (copy_scalar(service->exec, sizeof service->exec, entry, key, error,
                                 error_size) != 0)
                     return -1;
             }
@@ -235,8 +235,8 @@ static int parse_services(const struct yaml_value* list, struct dbusd_config* co
             }
         }
 
-        if (service->name[0] == '\0' || service->unit[0] == '\0')
-            return fail(error, error_size, "service entry %zu needs 'name' and 'unit'",
+        if (service->name[0] == '\0' || service->exec[0] == '\0')
+            return fail(error, error_size, "service entry %zu needs 'name' and 'exec'",
                         index);
 
         ++config->service_count;
