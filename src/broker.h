@@ -37,6 +37,7 @@ struct dbusd_connection {
     size_t                output_used;
     size_t                output_sent;
     int                   fd_support;
+    uint32_t              peer_pid;
     int                   incoming_fds[DBUSD_MAX_FDS];
     size_t                incoming_fd_count;
     struct dbusd_fd_batch batches[DBUSD_MAX_FD_BATCHES];

@@ -56,9 +56,41 @@ static int run_service(const char* name, const char* marker) {
                 if (count < 0)
                     count = 0;
 
+                // The bus must report the credentials it captured for us.
+                int uid_ok = 0;
+
+                const char* sender = dbus_message_get_sender(message);
+
+                if (sender != NULL) {
+                    DBusMessage* query = dbus_message_new_method_call(
+                        "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus", "GetConnectionUnixUser");
+
+                    if (query != NULL &&
+                        dbus_message_append_args(query, DBUS_TYPE_STRING, &sender,
+                                                 DBUS_TYPE_INVALID)) {
+                        DBusMessage* answer = dbus_connection_send_with_reply_and_block(
+                            connection, query, 2000, &error);
+                        dbus_uint32_t reported = 0;
+
+                        if (answer != NULL &&
+                            dbus_message_get_args(answer, &error, DBUS_TYPE_UINT32,
+                                                  &reported, DBUS_TYPE_INVALID) &&
+                            reported == (dbus_uint32_t) getuid())
+                            uid_ok = 1;
+
+                        if (answer != NULL)
+                            dbus_message_unref(answer);
+                    }
+
+                    if (query != NULL)
+                        dbus_message_unref(query);
+                }
+
                 FILE* file = fopen(marker, "w");
                 if (file != NULL) {
-                    fprintf(file, "%.*s\n", (int) count, buffer);
+                    fprintf(file, "%.*s %s\n", (int) count, buffer,
+                            uid_ok ? "uid-ok" : "uid-bad");
                     fclose(file);
                 }
 

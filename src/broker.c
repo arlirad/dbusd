@@ -33,6 +33,40 @@ struct ucred {
 #define DBUSD_BUS_NAME "org.freedesktop.DBus"
 #define DBUSD_BUS_PATH "/org/freedesktop/DBus"
 
+static const char bus_introspection[] =
+    "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n"
+    " \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n"
+    "<node>\n"
+    "  <interface name=\"org.freedesktop.DBus\">\n"
+    "    <method name=\"Hello\"><arg direction=\"out\" type=\"s\"/></method>\n"
+    "    <method name=\"RequestName\"><arg direction=\"in\" type=\"s\"/>"
+    "<arg direction=\"in\" type=\"u\"/><arg direction=\"out\" type=\"u\"/></method>\n"
+    "    <method name=\"ReleaseName\"><arg direction=\"in\" type=\"s\"/>"
+    "<arg direction=\"out\" type=\"u\"/></method>\n"
+    "    <method name=\"ListNames\"><arg direction=\"out\" type=\"as\"/></method>\n"
+    "    <method name=\"GetNameOwner\"><arg direction=\"in\" type=\"s\"/>"
+    "<arg direction=\"out\" type=\"s\"/></method>\n"
+    "    <method name=\"NameHasOwner\"><arg direction=\"in\" type=\"s\"/>"
+    "<arg direction=\"out\" type=\"b\"/></method>\n"
+    "    <method name=\"AddMatch\"><arg direction=\"in\" type=\"s\"/></method>\n"
+    "    <method name=\"RemoveMatch\"><arg direction=\"in\" type=\"s\"/></method>\n"
+    "    <method name=\"GetId\"><arg direction=\"out\" type=\"s\"/></method>\n"
+    "    <method name=\"GetConnectionUnixUser\"><arg direction=\"in\" type=\"s\"/>"
+    "<arg direction=\"out\" type=\"u\"/></method>\n"
+    "    <method name=\"GetConnectionUnixProcessID\">"
+    "<arg direction=\"in\" type=\"s\"/><arg direction=\"out\" type=\"u\"/></method>\n"
+    "    <signal name=\"NameOwnerChanged\"><arg type=\"s\"/><arg type=\"s\"/>"
+    "<arg type=\"s\"/></signal>\n"
+    "  </interface>\n"
+    "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n"
+    "    <method name=\"Introspect\"><arg direction=\"out\" type=\"s\"/></method>\n"
+    "  </interface>\n"
+    "  <interface name=\"org.freedesktop.DBus.Peer\">\n"
+    "    <method name=\"Ping\"/>\n"
+    "    <method name=\"GetMachineId\"><arg direction=\"out\" type=\"s\"/></method>\n"
+    "  </interface>\n"
+    "</node>\n";
+
 static uint32_t load_u32(const uint8_t* data, int big_endian) {
     if (big_endian)
         return (uint32_t) data[0] << 24 | (uint32_t) data[1] << 16 |
@@ -1054,6 +1088,37 @@ static void handle_bus_call(struct dbusd_broker*      broker,
     else if (strcmp(member, "GetId") == 0) {
         reply_string(broker, connection, header, "s", broker->guid);
     }
+    else if (strcmp(member, "Introspect") == 0) {
+        reply_string(broker, connection, header, "s", bus_introspection);
+    }
+    else if (strcmp(member, "GetConnectionUnixUser") == 0 ||
+             strcmp(member, "GetConnectionUnixProcessID") == 0) {
+        struct dbus_reader reader;
+        const char*        name = NULL;
+
+        body_reader(&reader, header, data);
+
+        if (dbus_reader_string(&reader, &name) != 0) {
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.InvalidArgs", "expected a name");
+
+            return;
+        }
+
+        struct dbusd_connection* target =
+            connection_by_id(broker, dbusd_names_owner(&broker->names, name));
+        if (target == NULL) {
+            reply_error(broker, connection, header,
+                        "org.freedesktop.DBus.Error.NameHasNoOwner",
+                        "the name has no owner");
+
+            return;
+        }
+
+        reply_u32(broker, connection, header,
+                  strcmp(member, "GetConnectionUnixUser") == 0 ? target->auth.peer_uid
+                                                               : target->peer_pid);
+    }
     else if (strcmp(member, "StartServiceByName") == 0) {
         struct dbus_reader reader;
         const char*        name  = NULL;
@@ -1608,6 +1673,8 @@ static void accept_connection(struct dbusd_broker* broker) {
     const int valid =
         getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 &&
         length >= sizeof credentials;
+
+    connection->peer_pid = valid ? (uint32_t) credentials.pid : 0;
 
     dbus_auth_init(&connection->auth, broker->guid, valid ? credentials.uid : 0, valid);
 }
