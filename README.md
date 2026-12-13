@@ -1,0 +1,48 @@
+# dbusd
+
+D-Bus message bus for Astia, written for this system instead of ported.
+
+The wire protocol is the real D-Bus one (little endian on the wire, both
+endiannesses parsed), so existing clients and tools can talk to it. What it
+does not inherit is the Linux/systemd machinery: configuration is YAML, and
+service activation goes through `daemond` instead of a second supervisor.
+
+## Layout
+
+- `src/message.{h,c}` - message codec: fixed header, header fields, signature
+  validation, generic value skipping and the body helpers the broker needs.
+- `tests/message_test.c` - golden vectors produced by libdbus, checked in both
+  directions (parse and byte-identical rebuild).
+
+## Configuration
+
+```yaml
+# /etc/dbusd/bus.yaml
+listen: /run/dbus/system_bus_socket
+limits:
+  max_message: 134217728
+  max_connections: 128
+policy:
+  - user: root
+    allow: all
+  - user: deploy
+    allow: [send, receive, own]
+    names: ["org.astia.*"]
+services:
+  - name: org.astia.networkd
+    unit: networkd
+```
+
+`services` only maps a bus name to a `daemond` unit; `dbusd` asks daemond to
+start it and never supervises the process itself.
+
+## Build and test
+
+Host tests (the codec only needs a C compiler and the checked-in vectors):
+
+```sh
+sh tests/run.sh
+```
+
+The Astia binary is built against an Astia sysroot with `build.sh` once the
+broker lands.
