@@ -19,3 +19,8 @@ ${CC:-cc} -std=c11 -Wall -Wextra -Werror -Wno-unused-function -D_DEFAULT_SOURCE 
     "$root/vendor/astiautils/src/yaml.c" -o "$out/config_test"
 
 "$out/config_test"
+
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic -I "$root/src" \
+    "$root/tests/auth_test.c" "$root/src/auth.c" -o "$out/auth_test"
+
+"$out/auth_test"
