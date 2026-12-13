@@ -47,9 +47,10 @@ services:
 ```
 
 `services` maps a bus name to the command that provides it.  D-Bus
-activation belongs to the bus: `dbusd` starts the service (handing it the bus
-address) and reaps it, while daemond supervises everything that does not need
-the bus.
+activation belongs to the bus: a call to an unowned name starts the service,
+queues the call and delivers it once the name is claimed (`dbusd` hands the
+service the bus address and reaps it).  Daemond supervises everything that
+does not need the bus.
 
 The policy list is enforced for owning a name, sending and receiving.  A
 connection matches an entry by uid (`user:` takes a name, a numeric uid or

@@ -4,7 +4,7 @@
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-binary=${1:?usage: broker_test.sh <dbusd binary>}
+binary=${1:?usage: broker_test.sh <dbusd binary> [activation helper]}
 
 command -v dbus-send >/dev/null 2>&1 || exit 0
 command -v dbus-monitor >/dev/null 2>&1 || exit 0
@@ -47,6 +47,13 @@ services:
   - name: org.astia.Activated
     exec: echo started > $work/activated; sleep 2
 EOF
+
+if [ "$#" -ge 2 ]; then
+    cat >>"$work/bus.yaml" <<EOF
+  - name: org.astia.AutoStart
+    exec: $2 org.astia.AutoStart $work/delivered
+EOF
+fi
 
 "$binary" --config "$work/bus.yaml" >"$work/broker.log" 2>&1 &
 broker=$!
@@ -114,6 +121,22 @@ grep -q "started" "$work/activated" || {
     cat "$work/broker.log" >&2
     exit 1
 }
+
+if [ "$#" -ge 2 ]; then
+    # A call to an unowned name starts the service and is delivered once it
+    # claims the name; the service then records it.
+    dbus-send --bus="$address" --reply-timeout=2000 --print-reply \
+        --dest=org.astia.AutoStart /org/astia/AutoStart \
+        org.astia.AutoStart.Ping >/dev/null 2>&1 || true
+
+    sleep 1
+
+    grep -q "delivered" "$work/delivered" || {
+        echo "the auto-started service did not receive the queued call:" >&2
+        cat "$work/broker.log" >&2
+        exit 1
+    }
+fi
 
 grep -q "NameOwnerChanged" "$work/monitor.log" || {
     echo "the monitor did not see NameOwnerChanged:" >&2

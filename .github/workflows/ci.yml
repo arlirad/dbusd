@@ -26,7 +26,7 @@ jobs:
       - name: Install clang
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y clang dbus
+          sudo apt-get install --no-install-recommends -y clang dbus libdbus-1-dev
 
       - name: Test
         run: sh tests/run.sh

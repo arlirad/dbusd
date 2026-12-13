@@ -39,4 +39,13 @@ ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic \
     -I "$root/src" -I "$root/vendor/astiautils/include" \
     "$root"/src/*.c "$root/vendor/astiautils/src/yaml.c" -o "$out/dbusd"
 
-sh "$root/tests/broker_test.sh" "$out/dbusd"
+if pkg-config --exists dbus-1 2>/dev/null; then
+    # shellcheck disable=SC2046
+    ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic \
+        "$root/tests/activation_service.c" $(pkg-config --cflags --libs dbus-1) \
+        -o "$out/activation_service"
+
+    sh "$root/tests/broker_test.sh" "$out/dbusd" "$out/activation_service"
+else
+    sh "$root/tests/broker_test.sh" "$out/dbusd"
+fi

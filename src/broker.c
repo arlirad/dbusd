@@ -109,6 +109,19 @@ static void emit_name_owner_changed(struct dbusd_broker* broker, const char* nam
 static void owner_changed(struct dbusd_broker* broker, const char* name,
                           const char* old_unique, int new_owner);
 
+static void flush_activation(struct dbusd_broker* broker, const char* name,
+                             struct dbusd_connection* owner);
+
+static uint64_t now_ms();
+
+static void reply_error_serial(struct dbusd_broker*     broker,
+                               struct dbusd_connection* connection, uint32_t reply_serial,
+                               const char* name, const char* text);
+
+static int build_delivery(struct dbusd_broker* broker, struct dbusd_connection* source,
+                          const struct dbus_header* header, const uint8_t* data,
+                          uint8_t* out, size_t capacity, size_t* written);
+
 static void close_connection(struct dbusd_broker*     broker,
                              struct dbusd_connection* connection) {
     if (!connection->used)
@@ -328,6 +341,111 @@ static const struct dbusd_service* service_named(struct dbusd_broker* broker,
     return NULL;
 }
 
+static uint64_t now_ms() {
+    struct timespec now = {0, 0};
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+
+    return (uint64_t) now.tv_sec * 1000u + (uint64_t) now.tv_nsec / 1000000u;
+}
+
+static int activation_pending(struct dbusd_broker* broker, const char* name) {
+    for (size_t index = 0; index < DBUSD_PENDING_MAX; ++index) {
+        if (broker->pending[index].used &&
+            strcmp(broker->pending[index].service, name) == 0)
+            return 1;
+    }
+
+    return 0;
+}
+
+static int queue_activation(struct dbusd_broker*      broker,
+                            struct dbusd_connection*  connection,
+                            const struct dbus_header* header, const uint8_t* data,
+                            const char* service) {
+    struct dbusd_pending* slot = NULL;
+
+    for (size_t index = 0; index < DBUSD_PENDING_MAX; ++index) {
+        if (!broker->pending[index].used) {
+            slot = &broker->pending[index];
+
+            break;
+        }
+    }
+
+    if (slot == NULL)
+        return -1;
+
+    const size_t capacity = (size_t) header->body_offset + header->body_length + 256;
+
+    uint8_t* message = malloc(capacity);
+
+    if (message == NULL)
+        return -1;
+
+    size_t written = 0;
+
+    if (build_delivery(broker, connection, header, data, message, capacity, &written) !=
+        0) {
+        free(message);
+
+        return -1;
+    }
+
+    slot->used          = 1;
+    slot->caller_id     = connection->id;
+    slot->caller_serial = header->serial;
+    slot->message       = message;
+    slot->size          = written;
+    slot->deadline_ms   = now_ms() + DBUSD_ACTIVATION_TIMEOUT_MS;
+
+    snprintf(slot->service, sizeof slot->service, "%s", service);
+
+    ++broker->pending_count;
+
+    return 0;
+}
+
+static void flush_activation(struct dbusd_broker* broker, const char* name,
+                             struct dbusd_connection* owner) {
+    for (size_t index = 0; index < DBUSD_PENDING_MAX; ++index) {
+        struct dbusd_pending* pending = &broker->pending[index];
+
+        if (!pending->used || strcmp(pending->service, name) != 0)
+            continue;
+
+        append_raw(owner, pending->message, pending->size);
+        free(pending->message);
+
+        *pending = (struct dbusd_pending){0};
+
+        --broker->pending_count;
+    }
+}
+
+static void expire_activations(struct dbusd_broker* broker) {
+    const uint64_t now = now_ms();
+
+    for (size_t index = 0; index < DBUSD_PENDING_MAX; ++index) {
+        struct dbusd_pending* pending = &broker->pending[index];
+
+        if (!pending->used || pending->deadline_ms > now)
+            continue;
+
+        struct dbusd_connection* caller = connection_by_id(broker, pending->caller_id);
+        if (caller != NULL)
+            reply_error_serial(broker, caller, pending->caller_serial,
+                               "org.freedesktop.DBus.Error.Spawn.ChildExited",
+                               "the service did not claim its name");
+
+        free(pending->message);
+
+        *pending = (struct dbusd_pending){0};
+
+        --broker->pending_count;
+    }
+}
+
 /* ---- policy ---------------------------------------------------------- */
 
 static int pattern_matches(const char* pattern, const char* name) {
@@ -405,6 +523,28 @@ static void reply_error(struct dbusd_broker* broker, struct dbusd_connection* co
         .sender       = DBUSD_BUS_NAME,
         .signature    = text != NULL ? "s" : NULL,
         .reply_serial = call->serial,
+    };
+
+    (void) append_message(connection, DBUS_ERROR, 0, ++broker->next_serial, &fields,
+                          broker->scratch, (uint32_t) writer.offset);
+}
+
+static void reply_error_serial(struct dbusd_broker*     broker,
+                               struct dbusd_connection* connection, uint32_t reply_serial,
+                               const char* name, const char* text) {
+    struct dbus_writer writer;
+
+    dbus_writer_init(&writer, broker->scratch, sizeof broker->scratch, 0, 0);
+
+    if (text != NULL && dbus_writer_string(&writer, text) != 0)
+        return;
+
+    const struct dbus_fields fields = {
+        .error_name   = name,
+        .destination  = dbusd_names_unique(&broker->names, connection->id),
+        .sender       = DBUSD_BUS_NAME,
+        .signature    = text != NULL ? "s" : NULL,
+        .reply_serial = reply_serial,
     };
 
     (void) append_message(connection, DBUS_ERROR, 0, ++broker->next_serial, &fields,
@@ -516,8 +656,13 @@ static void owner_changed(struct dbusd_broker* broker, const char* name,
                             new_unique != NULL ? new_unique : "");
 
     struct dbusd_connection* connection = connection_by_id(broker, new_owner);
-    if (connection != NULL)
-        send_name_signal(broker, connection, "NameAcquired", name);
+    if (connection == NULL)
+        return;
+
+    send_name_signal(broker, connection, "NameAcquired", name);
+
+    if (name[0] != ':')
+        flush_activation(broker, name, connection);
 }
 
 static void broadcast_signal(struct dbusd_broker*      broker,
@@ -623,12 +768,8 @@ static void handle_request_name(struct dbusd_broker*      broker,
 
     if (result == DBUSD_REQUEST_PRIMARY_OWNER) {
         const char* old_unique = dbusd_names_unique(&broker->names, owner_before);
-        const char* new_unique = dbusd_names_unique(&broker->names, owner_after);
 
-        emit_name_owner_changed(broker, name, old_unique != NULL ? old_unique : "",
-                                new_unique != NULL ? new_unique : "");
-
-        send_name_signal(broker, connection, "NameAcquired", name);
+        owner_changed(broker, name, old_unique, owner_after);
     }
 
     reply_u32(broker, connection, header, result);
@@ -930,6 +1071,21 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
         struct dbusd_connection* target = connection_by_id(broker, owner);
 
         if (target == NULL) {
+            const struct dbusd_service* service =
+                destination != NULL ? service_named(broker, destination) : NULL;
+
+            if (service != NULL && (header->flags & DBUS_NO_AUTO_START) == 0) {
+                const int pending_before = activation_pending(broker, destination);
+
+                if (queue_activation(broker, connection, header, data, destination) ==
+                    0) {
+                    if (!pending_before)
+                        (void) spawn_service(broker, service);
+
+                    return;
+                }
+            }
+
             if ((header->flags & DBUS_NO_REPLY_EXPECTED) == 0)
                 reply_error(broker, connection, header,
                             "org.freedesktop.DBus.Error.ServiceUnknown",
@@ -1010,11 +1166,9 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
     }
 }
 
-static void deliver(struct dbusd_broker* broker, struct dbusd_connection* target,
-                    struct dbusd_connection* source, const struct dbus_header* header,
-                    const uint8_t* data) {
-    (void) broker;
-
+static int build_delivery(struct dbusd_broker* broker, struct dbusd_connection* source,
+                          const struct dbus_header* header, const uint8_t* data,
+                          uint8_t* out, size_t capacity, size_t* written) {
     const struct dbus_fields fields = {
         .path         = header->path,
         .interface    = header->interface,
@@ -1027,8 +1181,19 @@ static void deliver(struct dbusd_broker* broker, struct dbusd_connection* target
         .unix_fds     = header->unix_fds,
     };
 
-    (void) append_message(target, header->type, header->flags, header->serial, &fields,
-                          data + header->body_offset, header->body_length);
+    return dbus_message_build(out, capacity, written, header->type, header->flags,
+                              header->serial, &fields, data + header->body_offset,
+                              header->body_length);
+}
+
+static void deliver(struct dbusd_broker* broker, struct dbusd_connection* target,
+                    struct dbusd_connection* source, const struct dbus_header* header,
+                    const uint8_t* data) {
+    size_t written = 0;
+
+    if (build_delivery(broker, source, header, data, target->output + target->output_used,
+                       sizeof target->output - target->output_used, &written) == 0)
+        target->output_used += written;
 }
 
 /* ---- connection I/O -------------------------------------------------- */
@@ -1229,7 +1394,8 @@ int dbusd_broker_run(struct dbusd_broker* broker) {
             ++count;
         }
 
-        const int ready = poll(fds, (nfds_t) count, -1);
+        const int timeout = broker->pending_count != 0 ? 250 : -1;
+        const int ready   = poll(fds, (nfds_t) count, timeout);
         if (ready < 0) {
             if (errno == EINTR)
                 continue;
@@ -1241,6 +1407,8 @@ int dbusd_broker_run(struct dbusd_broker* broker) {
 
         while (waitpid(-1, &child_status, WNOHANG) > 0) {
         }
+
+        expire_activations(broker);
 
         if ((fds[0].revents & POLLIN) != 0)
             accept_connection(broker);

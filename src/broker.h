@@ -11,6 +11,8 @@
 #define DBUSD_BROKER_CONNECTIONS 32
 #define DBUSD_IO_BUFFER 16384
 #define DBUSD_SCRATCH 16384
+#define DBUSD_PENDING_MAX 16
+#define DBUSD_ACTIVATION_TIMEOUT_MS 5000
 
 struct dbusd_connection {
     int                  used;
@@ -27,6 +29,17 @@ struct dbusd_connection {
     size_t               output_sent;
 };
 
+/* A method call waiting for its auto-started service to claim the name. */
+struct dbusd_pending {
+    int      used;
+    int      caller_id;
+    uint32_t caller_serial;
+    char     service[DBUSD_NAME_MAX];
+    uint8_t* message;
+    size_t   size;
+    uint64_t deadline_ms;
+};
+
 struct dbusd_broker {
     int                        listen_fd;
     const struct dbusd_config* config;
@@ -38,6 +51,8 @@ struct dbusd_broker {
     int                        running;
     uint32_t                   policy_uid[DBUSD_MAX_POLICIES];
     int                        policy_wildcard[DBUSD_MAX_POLICIES];
+    struct dbusd_pending       pending[DBUSD_PENDING_MAX];
+    size_t                     pending_count;
     uint8_t                    scratch[DBUSD_SCRATCH];
 };
 
