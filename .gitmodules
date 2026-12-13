@@ -1,3 +1,3 @@
-[submodule "third_party/astiautils"]
-	path = third_party/astiautils
+[submodule "vendor/astiautils"]
+	path = vendor/astiautils
 	url = https://github.com/arlirad/astiautils.git

@@ -12,7 +12,7 @@ service activation goes through `daemond` instead of a second supervisor.
 - `src/message.{h,c}` - message codec: fixed header, header fields, signature
   validation, generic value skipping and the body helpers the broker needs.
 - `src/config.{h,c}` - `bus.yaml` parsing on top of libastiautils' YAML subset
-  (`third_party/astiautils` is only needed for the host tests; the Astia build
+  (`vendor/astiautils` is only needed for the host tests; the Astia build
   links the library).
 - `tests/message_test.c` - golden vectors produced by libdbus, checked in both
   directions (parse and byte-identical rebuild).

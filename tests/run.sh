@@ -14,8 +14,8 @@ ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic -I"$root/src" \
 "$out/message_test"
 
 ${CC:-cc} -std=c11 -Wall -Wextra -Werror -Wno-unused-function -D_DEFAULT_SOURCE \
-    -I "$root/src" -I "$root/third_party/astiautils/include" \
+    -I "$root/src" -I "$root/vendor/astiautils/include" \
     "$root/tests/config_test.c" "$root/src/config.c" \
-    "$root/third_party/astiautils/src/yaml.c" -o "$out/config_test"
+    "$root/vendor/astiautils/src/yaml.c" -o "$out/config_test"
 
 "$out/config_test"
