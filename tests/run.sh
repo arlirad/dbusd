@@ -24,3 +24,13 @@ ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic -I "$root/src" \
     "$root/tests/auth_test.c" "$root/src/auth.c" -o "$out/auth_test"
 
 "$out/auth_test"
+
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic -I "$root/src" \
+    "$root/tests/names_test.c" "$root/src/names.c" -o "$out/names_test"
+
+"$out/names_test"
+
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic -I "$root/src" \
+    "$root/tests/match_test.c" "$root/src/match.c" -o "$out/match_test"
+
+"$out/match_test"
