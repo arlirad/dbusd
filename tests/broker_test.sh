@@ -26,14 +26,23 @@ cleanup() {
 
 trap cleanup EXIT INT TERM
 
+uid=$(id -u)
+
 cat >"$work/bus.yaml" <<EOF
 listen: $work/socket
 limits:
   max_message: 1048576
   max_connections: 8
 policy:
-  - user: root
-    allow: all
+  - user: $uid
+    allow:
+      - send
+      - receive
+  - user: $uid
+    allow:
+      - own
+    names:
+      - org.astia.*
 EOF
 
 "$binary" --config "$work/bus.yaml" >"$work/broker.log" 2>&1 &
@@ -72,6 +81,16 @@ reply=$(dbus-send --bus="$address" --print-reply --dest=org.freedesktop.DBus \
 echo "$reply" | grep -q "uint32 1" || {
     echo "RequestName was not granted:" >&2
     echo "$reply" >&2
+    exit 1
+}
+
+denied=$(dbus-send --bus="$address" --print-reply --dest=org.freedesktop.DBus \
+    /org/freedesktop/DBus org.freedesktop.DBus.RequestName \
+    string:org.other.Denied uint32:0 2>&1 || true)
+
+echo "$denied" | grep -q "AccessDenied" || {
+    echo "a name outside the policy was not denied:" >&2
+    echo "$denied" >&2
     exit 1
 }
 

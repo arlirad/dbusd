@@ -49,6 +49,11 @@ services:
 `services` only maps a bus name to a `daemond` unit; `dbusd` asks daemond to
 start it and never supervises the process itself.
 
+The policy list is enforced for owning a name, sending and receiving.  A
+connection matches an entry by uid (`user:` takes a name, a numeric uid or
+`*`) and by the optional `names:` patterns (`*` matches a suffix).  With no
+`policy` entries the bus stays open, which is the development default.
+
 ## Running
 
 ```sh

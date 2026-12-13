@@ -35,6 +35,8 @@ struct dbusd_broker {
     char                       guid[33];
     uint32_t                   next_serial;
     int                        running;
+    uint32_t                   policy_uid[DBUSD_MAX_POLICIES];
+    int                        policy_wildcard[DBUSD_MAX_POLICIES];
     uint8_t                    scratch[DBUSD_SCRATCH];
 };
 

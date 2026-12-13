@@ -9,7 +9,9 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <pwd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -140,6 +142,32 @@ void dbusd_broker_init(struct dbusd_broker* broker, const struct dbusd_config* c
 
     dbusd_names_init(&broker->names);
 
+    for (size_t index = 0; index < config->policy_count; ++index) {
+        const char* user = config->policies[index].user;
+
+        broker->policy_uid[index] = UINT32_MAX;
+
+        if (strcmp(user, "*") == 0) {
+            broker->policy_wildcard[index] = 1;
+
+            continue;
+        }
+
+        char* end = NULL;
+
+        unsigned long number = strtoul(user, &end, 10);
+
+        if (end != user && *end == '\0') {
+            broker->policy_uid[index] = (uint32_t) number;
+
+            continue;
+        }
+
+        struct passwd* entry = getpwnam(user);
+        if (entry != NULL)
+            broker->policy_uid[index] = entry->pw_uid;
+    }
+
     struct timespec now = {0, 0};
 
     clock_gettime(CLOCK_REALTIME, &now);
@@ -241,6 +269,65 @@ int dbusd_broker_listen(struct dbusd_broker* broker, const char* path) {
 void dbusd_broker_stop(struct dbusd_broker* broker) {
     if (broker != NULL)
         broker->running = 0;
+}
+
+/* ---- policy ---------------------------------------------------------- */
+
+static int pattern_matches(const char* pattern, const char* name) {
+    if (name == NULL)
+        return 0;
+
+    const size_t length = strlen(pattern);
+
+    if (length > 0 && pattern[length - 1] == '*')
+        return strncmp(pattern, name, length - 1) == 0;
+
+    return strcmp(pattern, name) == 0;
+}
+
+static int names_match(const struct dbusd_policy* policy, const char* name) {
+    if (policy->name_count == 0)
+        return 1;
+
+    for (size_t index = 0; index < policy->name_count; ++index) {
+        if (pattern_matches(policy->names[index], name))
+            return 1;
+    }
+
+    return 0;
+}
+
+/// Every matching rule can grant; nothing grants by default once a policy
+/// exists.  An empty policy list keeps the bus open (the development default).
+static int policy_allows(struct dbusd_broker* broker, struct dbusd_connection* connection,
+                         enum dbusd_permission permission, const char* name) {
+    if (broker->config->policy_count == 0)
+        return 1;
+
+    const uint32_t uid = connection->auth.peer_uid;
+
+    if (!connection->auth.peer_uid_valid)
+        return 0;
+
+    for (size_t index = 0; index < broker->config->policy_count; ++index) {
+        const struct dbusd_policy* policy = &broker->config->policies[index];
+
+        if (!broker->policy_wildcard[index] && broker->policy_uid[index] != uid)
+            continue;
+
+        if (!names_match(policy, name))
+            continue;
+
+        if (policy->allow_all)
+            return 1;
+
+        for (size_t allowed = 0; allowed < policy->allow_count; ++allowed) {
+            if (policy->allow[allowed] == permission)
+                return 1;
+        }
+    }
+
+    return 0;
 }
 
 /* ---- dispatching ----------------------------------------------------- */
@@ -380,6 +467,9 @@ static void broadcast_signal(struct dbusd_broker*      broker,
         if (!connection->used || !connection->helloed)
             continue;
 
+        if (!policy_allows(broker, connection, DBUSD_ALLOW_RECEIVE, NULL))
+            continue;
+
         if (!dbusd_matches_signal(&connection->matches, &signal))
             continue;
 
@@ -438,6 +528,13 @@ static void handle_request_name(struct dbusd_broker*      broker,
     if (!dbusd_name_valid(name)) {
         reply_error(broker, connection, header, "org.freedesktop.DBus.Error.InvalidArgs",
                     "invalid bus name");
+
+        return;
+    }
+
+    if (!policy_allows(broker, connection, DBUSD_ALLOW_OWN, name)) {
+        reply_error(broker, connection, header, "org.freedesktop.DBus.Error.AccessDenied",
+                    "owning this name is not allowed");
 
         return;
     }
@@ -714,6 +811,15 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
             return;
         }
 
+        if (!policy_allows(broker, connection, DBUSD_ALLOW_SEND, destination)) {
+            if ((header->flags & DBUS_NO_REPLY_EXPECTED) == 0)
+                reply_error(broker, connection, header,
+                            "org.freedesktop.DBus.Error.AccessDenied",
+                            "sending to this destination is not allowed");
+
+            return;
+        }
+
         const int owner = dbusd_names_owner(&broker->names, destination);
 
         struct dbusd_connection* target = connection_by_id(broker, owner);
@@ -727,6 +833,15 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
             return;
         }
 
+        if (!policy_allows(broker, target, DBUSD_ALLOW_RECEIVE, destination)) {
+            if ((header->flags & DBUS_NO_REPLY_EXPECTED) == 0)
+                reply_error(broker, connection, header,
+                            "org.freedesktop.DBus.Error.AccessDenied",
+                            "the destination refuses this message");
+
+            return;
+        }
+
         deliver(broker, target, connection, header, data);
 
         return;
@@ -736,23 +851,31 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
         if (destination == NULL)
             return;
 
+        if (!policy_allows(broker, connection, DBUSD_ALLOW_SEND, destination))
+            return;
+
         const int owner = dbusd_names_owner(&broker->names, destination);
 
         struct dbusd_connection* target = connection_by_id(broker, owner);
 
-        if (target != NULL)
+        if (target != NULL &&
+            policy_allows(broker, target, DBUSD_ALLOW_RECEIVE, destination))
             deliver(broker, target, connection, header, data);
 
         return;
     }
 
     if (header->type == DBUS_SIGNAL) {
+        if (!policy_allows(broker, connection, DBUSD_ALLOW_SEND, destination))
+            return;
+
         if (destination != NULL) {
             const int owner = dbusd_names_owner(&broker->names, destination);
 
             struct dbusd_connection* target = connection_by_id(broker, owner);
 
-            if (target != NULL)
+            if (target != NULL &&
+                policy_allows(broker, target, DBUSD_ALLOW_RECEIVE, destination))
                 deliver(broker, target, connection, header, data);
 
             return;
@@ -769,6 +892,9 @@ static void dispatch(struct dbusd_broker* broker, struct dbusd_connection* conne
             struct dbusd_connection* target = &broker->connections[index];
 
             if (!target->used || target == connection || !target->helloed)
+                continue;
+
+            if (!policy_allows(broker, target, DBUSD_ALLOW_RECEIVE, NULL))
                 continue;
 
             if (!dbusd_matches_signal(&target->matches, &signal))
