@@ -85,6 +85,15 @@ sleep 1
 names=$(dbus-send --bus="$address" --print-reply --dest=org.freedesktop.DBus \
     /org/freedesktop/DBus org.freedesktop.DBus.ListNames)
 
+introspection=$(dbus-send --bus="$address" --print-reply --dest=org.freedesktop.DBus \
+    /org/freedesktop/DBus org.freedesktop.DBus.Introspectable.Introspect)
+
+echo "$introspection" | grep -q "org.freedesktop.DBus.Peer" || {
+    echo "Introspect did not describe the bus:" >&2
+    echo "$introspection" >&2
+    exit 1
+}
+
 echo "$names" | grep -q "org.freedesktop.DBus" || {
     echo "ListNames did not include the bus name:" >&2
     echo "$names" >&2
@@ -155,7 +164,7 @@ if [ "$#" -ge 3 ]; then
 
     sleep 1
 
-    grep -q "hello" "$work/fd-marker" || {
+    grep -q "hello uid-ok" "$work/fd-marker" || {
         echo "the service did not receive the passed descriptor:" >&2
         cat "$work/broker.log" >&2
         exit 1
